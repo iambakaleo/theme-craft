@@ -79,6 +79,13 @@ def _string_set(value: object, field: str) -> frozenset[str]:
     return frozenset(value)
 
 
+def _optional_string_set(value: object, field: str) -> frozenset[str] | None:
+    """Parse an optional JSON array of strings into a frozenset or ``None``."""
+    if value is None:
+        return None
+    return _string_set(value, field)
+
+
 def snapshot_to_dict(snapshot: RollbackSnapshot) -> dict[str, object]:
     """Serialise a rollback snapshot.
 
@@ -88,15 +95,18 @@ def snapshot_to_dict(snapshot: RollbackSnapshot) -> dict[str, object]:
     Returns:
         A JSON-serialisable dictionary.
     """
+    extensions = (
+        None
+        if snapshot.enabled_managed_extensions is None
+        else sorted(snapshot.enabled_managed_extensions)
+    )
     return {
         "schema_version": _STATE_SCHEMA_VERSION,
         "snapshot_id": snapshot.snapshot_id,
         "created_at": snapshot.created_at,
         "previous_profile_id": snapshot.previous_profile_id,
         "settings": settings_to_dict(snapshot.settings),
-        "enabled_managed_extensions": sorted(
-            snapshot.enabled_managed_extensions
-        ),
+        "enabled_managed_extensions": extensions,
         "gtk4_entries": [entry_to_dict(e) for e in snapshot.gtk4_entries],
     }
 
@@ -125,8 +135,8 @@ def snapshot_from_dict(data: object) -> RollbackSnapshot:
             data.get("previous_profile_id")
         ),
         settings=settings_from_dict(data.get("settings", {})),
-        enabled_managed_extensions=_string_set(
-            data.get("enabled_managed_extensions", []),
+        enabled_managed_extensions=_optional_string_set(
+            data.get("enabled_managed_extensions"),
             "enabled_managed_extensions",
         ),
         gtk4_entries=tuple(entry_from_dict(item) for item in entries),

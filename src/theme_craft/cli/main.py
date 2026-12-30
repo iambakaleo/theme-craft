@@ -12,7 +12,9 @@ from theme_craft.cli.commands import (
     handle_apply,
     handle_backup_native,
     handle_delete,
+    handle_export,
     handle_gui,
+    handle_import,
     handle_list,
     handle_rollback,
     handle_save,
@@ -41,6 +43,8 @@ _HANDLERS: dict[str, CommandHandler] = {
     "save": handle_save,
     "delete": handle_delete,
     "rollback": handle_rollback,
+    "export": handle_export,
+    "import": handle_import,
 }
 
 
@@ -120,6 +124,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_apply_subparser(subparsers, fmt_parent)
     _add_save_subparser(subparsers, fmt_parent)
     _add_delete_subparser(subparsers, fmt_parent)
+    _add_export_subparser(subparsers, fmt_parent)
+    _add_import_subparser(subparsers, fmt_parent)
 
     subparsers.add_parser(
         "rollback",
@@ -208,6 +214,65 @@ def _add_delete_subparser(
     )
 
 
+def _add_export_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    fmt_parent: argparse.ArgumentParser,
+) -> None:
+    """Register the ``export`` subcommand."""
+    export_parser = subparsers.add_parser(
+        "export",
+        parents=[fmt_parent],
+        help="将指定主题方案脱敏导出为 .utheme.zip 归档包",
+    )
+    export_parser.add_argument(
+        "profile_id", metavar="<id>", help="待导出的方案 ID"
+    )
+    export_parser.add_argument(
+        "output_path",
+        metavar="<output_path>",
+        help="导出的 .utheme.zip 目标文件路径",
+    )
+    export_parser.add_argument(
+        "--include-wallpaper",
+        action="store_true",
+        help="将本机 file:// 壁纸复制到归档 wallpapers/ 并改写为相对路径",
+    )
+
+
+def _add_import_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    fmt_parent: argparse.ArgumentParser,
+) -> None:
+    """Register the ``import`` subcommand."""
+    import_parser = subparsers.add_parser(
+        "import",
+        parents=[fmt_parent],
+        help="只读安全预检并原子导入本地 .utheme.zip 主题包",
+    )
+    import_parser.add_argument(
+        "archive_path",
+        metavar="<archive_path>",
+        help="待导入的 .utheme.zip 归档文件路径",
+    )
+    import_parser.add_argument(
+        "--id",
+        dest="target_id",
+        default=None,
+        metavar="NEW_ID",
+        help="以指定的新方案 ID 重命名导入",
+    )
+    import_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="允许覆盖已存在的同名非锁定自定义方案",
+    )
+    import_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅执行只读安全与依赖预检并输出报告，不执行任何写入",
+    )
+
+
 def _resolve_format(args: argparse.Namespace) -> OutputFormat:
     """Pick the active output format from top-level or subcommand flags."""
     raw = getattr(args, "sub_output_format", None) or args.output_format
@@ -250,4 +315,4 @@ def main(
         return exit_code_for_error(error)
 
     emit_success(output, fmt)
-    return EXIT_OK
+    return output.exit_code

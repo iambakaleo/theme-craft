@@ -36,7 +36,8 @@ class RollbackSnapshot:
         created_at: ISO-8601 UTC timestamp.
         previous_profile_id: Active profile before the switch.
         settings: Key id to value; ``None`` means "unset, reset on undo".
-        enabled_managed_extensions: Managed extensions enabled before.
+        enabled_managed_extensions: Managed extensions enabled before, or
+            ``None`` when the switch did not touch extensions.
         gtk4_entries: Managed GTK4 entries present before.
     """
 
@@ -44,7 +45,7 @@ class RollbackSnapshot:
     created_at: str
     previous_profile_id: str | None
     settings: Mapping[str, SettingValue | None]
-    enabled_managed_extensions: frozenset[str]
+    enabled_managed_extensions: frozenset[str] | None = None
     gtk4_entries: tuple[Gtk4Entry, ...] = ()
 
 

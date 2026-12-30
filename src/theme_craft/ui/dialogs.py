@@ -3,25 +3,37 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 from theme_craft.core.constants import LOCKED_PROFILE_IDS  # noqa: E402
 from theme_craft.errors import ThemeCraftError  # noqa: E402
-from theme_craft.models import SwitchReport, ThemeProfile  # noqa: E402
+from theme_craft.models import (  # noqa: E402
+    ImportInspectionReport,
+    ImportReport,
+    SwitchReport,
+    ThemeProfile,
+)
 from theme_craft.ui.context import UiContext  # noqa: E402
 from theme_craft.ui.countdown import (  # noqa: E402
     DEFAULT_ROLLBACK_SECONDS,
     RollbackCountdownController,
 )
 from theme_craft.ui.presenters import (  # noqa: E402
+    ImportPreflightViewModel,
+    ImportTargetRequest,
     ProfileRowViewModel,
     SaveProfileRequest,
+    build_import_preflight_view,
+    build_profile_rows,
+    default_export_filename,
     format_error_feedback,
+    validate_import_target_form,
     validate_save_profile_form,
 )
 
@@ -328,3 +340,304 @@ def present_rollback_countdown_dialog(
     session = _CountdownDialogSession(ctx, profile_id, total_seconds)
     session.present()
     return session.controller
+
+
+def _resolve_parent_window(widget: Gtk.Widget) -> Gtk.Window | None:
+    """Return the enclosing ``Gtk.Window`` of ``widget``, if any."""
+    if isinstance(widget, Gtk.Window):
+        return widget
+    root = widget.get_root()
+    return root if isinstance(root, Gtk.Window) else None
+
+
+def _build_utheme_filter_store() -> tuple[Gio.ListStore, Gtk.FileFilter]:
+    """Build a ``Gio.ListStore`` with the ``.utheme.zip`` file filter."""
+    utheme_filter = Gtk.FileFilter()
+    utheme_filter.set_name("Theme Craft 主题包 (*.utheme.zip)")
+    utheme_filter.add_pattern("*.utheme.zip")
+    utheme_filter.add_pattern("*.zip")
+    store = Gio.ListStore.new(Gtk.FileFilter)
+    store.append(utheme_filter)
+    return store, utheme_filter
+
+
+def choose_export_archive_path(
+    ctx: UiContext,
+    profile_id: str,
+    title: str,
+    on_chosen: Callable[[Path], None],
+) -> None:
+    """Open ``Gtk.FileDialog.save`` for exporting ``<id>.utheme.zip``.
+
+    Args:
+        ctx: Shared window UI context.
+        profile_id: Identifier of the profile being exported.
+        title: Display name shown in the dialog title.
+        on_chosen: Callback invoked on the GTK main loop with the chosen path.
+    """
+    filters, default_filter = _build_utheme_filter_store()
+    dialog = Gtk.FileDialog(
+        title=f"脱敏导出主题方案「{title}」",
+        initial_name=default_export_filename(profile_id),
+    )
+    dialog.set_filters(filters)
+    dialog.set_default_filter(default_filter)
+
+    def _on_saved(source: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            gfile = source.save_finish(result)
+        except GLib.Error:
+            return
+        local_path = gfile.get_path() if gfile is not None else None
+        if local_path:
+            on_chosen(Path(local_path))
+
+    dialog.save(_resolve_parent_window(ctx.parent_widget), None, _on_saved)
+
+
+def choose_import_archive_path(
+    ctx: UiContext,
+    on_chosen: Callable[[Path], None],
+) -> None:
+    """Open ``Gtk.FileDialog.open`` for picking a ``.utheme.zip`` archive.
+
+    Args:
+        ctx: Shared window UI context.
+        on_chosen: Callback invoked on the GTK main loop with the chosen path.
+    """
+    filters, default_filter = _build_utheme_filter_store()
+    dialog = Gtk.FileDialog(title="选择本地主题归档包（.utheme.zip）")
+    dialog.set_filters(filters)
+    dialog.set_default_filter(default_filter)
+
+    def _on_opened(source: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            gfile = source.open_finish(result)
+        except GLib.Error:
+            return
+        local_path = gfile.get_path() if gfile is not None else None
+        if local_path:
+            on_chosen(Path(local_path))
+
+    dialog.open(_resolve_parent_window(ctx.parent_widget), None, _on_opened)
+
+
+class _ImportPreflightDialogState:
+    """Encapsulate widgets and live validation for package preflight."""
+
+    def __init__(
+        self,
+        ctx: UiContext,
+        report: ImportInspectionReport,
+        existing_rows: Sequence[ProfileRowViewModel],
+    ) -> None:
+        """Build the preflight inspection ``Adw.Dialog``."""
+        self._ctx = ctx
+        self._report = report
+        self._existing = tuple(existing_rows)
+        self._vm: ImportPreflightViewModel = build_import_preflight_view(
+            report, self._existing
+        )
+        self.dialog = Adw.Dialog(
+            title="主题包导入安全预检报告",
+            content_width=520,
+        )
+        self.id_row = Adw.EntryRow(
+            title="导入目标方案 ID",
+            text=self._vm.initial_profile_id,
+        )
+        self.overwrite_row = Adw.SwitchRow(
+            title="允许覆盖同名自定义方案",
+            subtitle="仅对非锁定方案生效；原生基线不可覆盖",
+            active=False,
+        )
+        self.feedback_label = Gtk.Label(
+            wrap=True,
+            xalign=0.0,
+            visible=False,
+            margin_top=4,
+        )
+        self.confirm_button = Gtk.Button(
+            label="确认导入",
+            sensitive=self._vm.can_confirm,
+        )
+        self.confirm_button.add_css_class("suggested-action")
+        self._assemble()
+        if self._vm.is_safe:
+            self._revalidate_live()
+
+    def _assemble(self) -> None:
+        """Construct header bar, metadata, security status and target form."""
+        cancel_btn = Gtk.Button(label="取消")
+        cancel_btn.connect("clicked", lambda _btn: self.dialog.close())
+        self.confirm_button.connect("clicked", self._on_confirm_clicked)
+
+        header = Adw.HeaderBar(show_end_title_buttons=False)
+        header.pack_start(cancel_btn)
+        header.pack_end(self.confirm_button)
+
+        body_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=14,
+            margin_top=16,
+            margin_bottom=16,
+            margin_start=16,
+            margin_end=16,
+        )
+        body_box.append(self._build_metadata_group())
+        body_box.append(self._build_security_group())
+        if self._vm.is_safe:
+            body_box.append(self._build_target_group())
+            body_box.append(self.feedback_label)
+
+        scrolled = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+            max_content_height=460,
+            child=body_box,
+        )
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(header)
+        toolbar_view.set_content(scrolled)
+        self.dialog.set_child(toolbar_view)
+
+    def _build_metadata_group(self) -> Adw.PreferencesGroup:
+        """Build the package metadata summary group."""
+        group = Adw.PreferencesGroup(
+            title="主题包元信息",
+            description=f"归档文件：{self._vm.archive_name}",
+        )
+        for title, subtitle in (
+            ("方案名称与版本", f"{self._vm.name} (v{self._vm.version})"),
+            ("作者", self._vm.author),
+            ("描述", self._vm.description),
+            ("预计解压规模", self._vm.size_summary),
+        ):
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            row.set_use_markup(False)
+            group.add(row)
+        return group
+
+    def _build_security_group(self) -> Adw.PreferencesGroup:
+        """Build the security check status, blockers and extension group."""
+        group = Adw.PreferencesGroup(title="安全预检与依赖检查")
+        status_row = Adw.ActionRow(
+            title=f"安全状态：{self._vm.status_badge}",
+            subtitle=self._vm.status_summary,
+        )
+        status_row.set_use_markup(False)
+        badge = Gtk.Label(label=self._vm.status_badge, valign=Gtk.Align.CENTER)
+        badge.add_css_class("caption")
+        badge.add_css_class("accent" if self._vm.is_safe else "error")
+        status_row.add_suffix(badge)
+        group.add(status_row)
+
+        for reason in self._vm.blocking_reasons:
+            err_row = Adw.ActionRow(title="拦截原因", subtitle=reason)
+            err_row.set_use_markup(False)
+            err_row.add_css_class("error")
+            group.add(err_row)
+
+        for ext_label in self._vm.missing_extensions:
+            ext_row = Adw.ActionRow(
+                title="本机未安装的托管扩展（应用时自动跳过）",
+                subtitle=ext_label,
+            )
+            ext_row.set_use_markup(False)
+            group.add(ext_row)
+
+        for warn in self._vm.warnings:
+            warn_row = Adw.ActionRow(title="预检提示", subtitle=warn)
+            warn_row.set_use_markup(False)
+            group.add(warn_row)
+        return group
+
+    def _build_target_group(self) -> Adw.PreferencesGroup:
+        """Build the editable target ID and overwrite option group."""
+        group = Adw.PreferencesGroup(
+            title="导入目标设置",
+            description="若与本地已有方案重名，可直接修改为新的方案 ID。",
+        )
+        self.id_row.connect("changed", lambda _e: self._revalidate_live())
+        self.overwrite_row.connect(
+            "notify::active", lambda _r, _p: self._revalidate_live()
+        )
+        group.add(self.id_row)
+        group.add(self.overwrite_row)
+        return group
+
+    def _revalidate_live(self) -> None:
+        """Update button sensitivity and inline notice as target ID changes."""
+        try:
+            validate_import_target_form(
+                self._report,
+                self.id_row.get_text(),
+                overwrite=self.overwrite_row.get_active(),
+                existing_profiles=self._existing,
+            )
+        except ThemeCraftError as error:
+            self.confirm_button.set_sensitive(False)
+            self.feedback_label.set_label(str(error))
+            self.feedback_label.add_css_class("error")
+            self.feedback_label.set_visible(True)
+            return
+        self.confirm_button.set_sensitive(True)
+        self.feedback_label.set_visible(False)
+
+    def _on_confirm_clicked(self, _button: Gtk.Button) -> None:
+        """Validate target request and dispatch ``import_package``."""
+        try:
+            request = validate_import_target_form(
+                self._report,
+                self.id_row.get_text(),
+                overwrite=self.overwrite_row.get_active(),
+                existing_profiles=self._existing,
+            )
+        except ThemeCraftError as error:
+            feedback = format_error_feedback(error)
+            self.feedback_label.set_label(feedback.detail)
+            self.feedback_label.set_visible(True)
+            self._ctx.show_toast(feedback.toast)
+            return
+
+        self.dialog.close()
+        self._dispatch_import(request)
+
+    def _dispatch_import(self, request: ImportTargetRequest) -> None:
+        """Execute ``service.import_package`` on the background worker."""
+        archive_path = self._report.archive_path
+
+        def _work() -> ImportReport:
+            return self._ctx.service.import_package(
+                archive_path,
+                target_id=request.target_id,
+                overwrite=request.overwrite,
+            )
+
+        def _done(imported: ImportReport) -> None:
+            verb = "已覆盖导入" if imported.overwritten else "已导入"
+            self._ctx.show_toast(
+                f"{verb}主题方案「{imported.profile.name}」"
+                f"（{imported.profile.profile_id}）"
+            )
+
+        self._ctx.run_task(
+            f"正在安全导入主题方案「{request.target_id}」",
+            _work,
+            on_done=_done,
+        )
+
+
+def present_import_preflight_dialog(
+    ctx: UiContext,
+    report: ImportInspectionReport,
+) -> None:
+    """Present the modal ``.utheme.zip`` preflight inspection dialog.
+
+    Args:
+        ctx: Shared window UI context.
+        report: Read-only preflight inspection report.
+    """
+    existing_rows = build_profile_rows(ctx.service)
+    state = _ImportPreflightDialogState(ctx, report, existing_rows)
+    state.dialog.present(ctx.parent_widget)

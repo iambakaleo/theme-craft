@@ -19,12 +19,14 @@ from theme_craft.core.constants import (
     EXTENSION_UUID_PATTERN,
     FORBIDDEN_DCONF_PREFIXES,
     FORBIDDEN_KEYS,
+    GTK4_DIR_ENV_VAR,
     MANAGED_EXTENSION_UUIDS,
     MANAGED_EXTENSIONS,
     ensure_archive_path_allowed,
     ensure_key_allowed,
     ensure_managed_extension,
 )
+from theme_craft.core.paths import AppPaths
 from theme_craft.errors import SafetyViolationError
 from theme_craft.models import (
     SettingBackend,
@@ -285,3 +287,37 @@ def test_unidirectional_layer_dependencies_and_lazy_gi_import() -> None:
     for layer in ("cli", "ui"):
         for path in (SRC_ROOT / layer).rglob("*.py"):
             _assert_presentation_imports_safe(layer, path)
+
+
+def test_theme_craft_gtk4_dir_isolates_gtk4_without_touching_xdg_config(
+    tmp_path: Path,
+) -> None:
+    # S-08: THEME_CRAFT_GTK4_DIR overrides gtk4_config_dir independently so
+    # real-session sandboxes never need to override XDG_CONFIG_HOME (dconf).
+    real_home = tmp_path / "real-home"
+    real_config = real_home / ".config"
+    sandbox_data = tmp_path / "sandbox" / "data"
+    sandbox_state = tmp_path / "sandbox" / "state"
+    sandbox_gtk4 = tmp_path / "sandbox" / "gtk-4.0"
+
+    env = {
+        "HOME": str(real_home),
+        "XDG_DATA_HOME": str(sandbox_data),
+        "XDG_STATE_HOME": str(sandbox_state),
+        GTK4_DIR_ENV_VAR: str(sandbox_gtk4),
+    }
+    paths = AppPaths.from_environment(env)
+    assert paths.gtk4_config_dir == sandbox_gtk4
+    assert paths.data_dir == sandbox_data / "theme-craft"
+    assert paths.state_dir == sandbox_state / "theme-craft"
+    assert not paths.gtk4_config_dir.is_relative_to(real_config)
+
+    # Relative or empty THEME_CRAFT_GTK4_DIR falls back to XDG_CONFIG_HOME.
+    fallback_paths = AppPaths.from_environment(
+        {
+            "HOME": str(real_home),
+            "XDG_CONFIG_HOME": str(real_config),
+            GTK4_DIR_ENV_VAR: "relative/gtk-4.0",
+        }
+    )
+    assert fallback_paths.gtk4_config_dir == real_config / "gtk-4.0"

@@ -503,3 +503,68 @@ def test_switch_to_native_strict_restore_resets_unset_dconf_keys(
     assert {"user-theme.name", "dock.autohide"} <= resets
     assert fake_adapter.settings["user-theme.name"] is None
     assert fake_adapter.settings["dock.autohide"] is None
+
+
+def test_partial_switch_without_extensions_skips_extension_calls(
+    app_paths: AppPaths, fake_adapter: FakeSystemAdapter
+) -> None:
+    # W-18: Partial apply excluding EXTENSIONS makes 0 extension calls during
+    # save-snapshot AND rollback, preserving user-enabled managed extensions.
+    fake_adapter.enabled_extensions.update(
+        {"ubuntu-dock@ubuntu.com", "blur-my-shell@aunetx"}
+    )
+    harness = _Harness(app_paths, fake_adapter)
+    harness.baseline.capture()
+    harness.add_profile(
+        "mac-light",
+        gtk4_mode=Gtk4Mode.COPY,
+        extensions=("dash-to-dock@micxgx.gmail.com",),
+    )
+    before_exts = set(fake_adapter.enabled_extensions)
+    fake_adapter.clear_logs()
+
+    options = SwitchOptions(
+        components=frozenset({ThemeComponent.THEME, ThemeComponent.ICONS})
+    )
+    harness.switcher.apply("mac-light", options)
+
+    ext_methods = {
+        "list_enabled_extensions",
+        "list_installed_extensions",
+        "enable_extension",
+        "disable_extension",
+    }
+    assert [c for c in fake_adapter.all_calls if c.method in ext_methods] == []
+    snapshot = harness.state.load_snapshot()
+    assert snapshot.enabled_managed_extensions is None
+    assert fake_adapter.enabled_extensions == before_exts
+    assert fake_adapter.settings["interface.gtk-theme"] == "WhiteSur-Light"
+
+    # Rollback of that partial switch must also make 0 extension calls and
+    # never disable the user's existing managed extensions.
+    fake_adapter.clear_logs()
+    harness.switcher.rollback_last()
+    assert [c for c in fake_adapter.all_calls if c.method in ext_methods] == []
+    assert fake_adapter.enabled_extensions == before_exts
+    assert fake_adapter.settings["interface.gtk-theme"] == "Yaru"
+
+
+def test_legacy_snapshot_json_with_extension_list_still_rolls_back(
+    app_paths: AppPaths, fake_adapter: FakeSystemAdapter
+) -> None:
+    # W-19: Legacy snapshot JSON storing enabled_managed_extensions as a list
+    # remains backwards-compatible and restores extensions on rollback.
+    harness = _Harness(app_paths, fake_adapter)
+    harness.baseline.capture()
+    harness.add_profile("mac-light", gtk4_mode=Gtk4Mode.NONE)
+    harness.switcher.apply("mac-light", SwitchOptions())
+
+    raw_text = app_paths.rollback_file.read_text(encoding="utf-8")
+    assert '"enabled_managed_extensions": [' in raw_text
+    loaded = harness.state.load_snapshot()
+    assert loaded.enabled_managed_extensions == frozenset(
+        {"ubuntu-dock@ubuntu.com"}
+    )
+
+    harness.switcher.rollback_last()
+    assert "ubuntu-dock@ubuntu.com" in fake_adapter.enabled_extensions

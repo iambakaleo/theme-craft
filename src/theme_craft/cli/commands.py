@@ -5,11 +5,15 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable
+from pathlib import Path
 
 from theme_craft.cli.output import (
     CommandOutput,
     format_backup,
     format_deleted_profile,
+    format_export_report,
+    format_import_report,
+    format_inspection_report,
     format_profile_list,
     format_saved_profile,
     format_status,
@@ -163,6 +167,55 @@ def handle_rollback(
     del args
     report = service.rollback()
     return format_switch_report(report, command="rollback")
+
+
+def handle_export(
+    args: argparse.Namespace, service: ThemeCraftService
+) -> CommandOutput:
+    """Execute ``theme-craft export``.
+
+    Args:
+        args: Parsed CLI arguments carrying ``profile_id``, ``output_path``,
+            and ``include_wallpaper``.
+        service: Active facade instance.
+
+    Returns:
+        Rendered export report.
+    """
+    report = service.export_profile(
+        args.profile_id,
+        Path(args.output_path),
+        include_wallpaper=bool(args.include_wallpaper),
+    )
+    return format_export_report(report)
+
+
+def handle_import(
+    args: argparse.Namespace, service: ThemeCraftService
+) -> CommandOutput:
+    """Execute ``theme-craft import`` (or ``--dry-run`` preflight scan).
+
+    Args:
+        args: Parsed CLI arguments carrying ``archive_path``, ``target_id``,
+            ``overwrite``, and ``dry_run``.
+        service: Active facade instance.
+
+    Returns:
+        Rendered preflight inspection report or import report.
+    """
+    archive_path = Path(args.archive_path)
+    if args.dry_run:
+        inspection = service.inspect_package(
+            archive_path,
+            target_id=args.target_id,
+        )
+        return format_inspection_report(inspection, dry_run=True)
+    imported = service.import_package(
+        archive_path,
+        target_id=args.target_id,
+        overwrite=bool(args.overwrite),
+    )
+    return format_import_report(imported)
 
 
 def handle_gui(service_factory: ServiceFactory) -> int:

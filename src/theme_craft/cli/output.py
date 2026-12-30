@@ -16,6 +16,9 @@ from theme_craft.errors import (
 )
 from theme_craft.models import (
     DeleteReport,
+    ExportReport,
+    ImportInspectionReport,
+    ImportReport,
     NativeBaseline,
     OutputFormat,
     PlannedAction,
@@ -23,6 +26,7 @@ from theme_craft.models import (
     StatusReport,
     SwitchReport,
     ThemeProfile,
+    ValidationIssue,
 )
 
 EXIT_OK = 0
@@ -41,11 +45,13 @@ class CommandOutput:
         command: Subcommand name (for example ``list`` or ``apply``).
         data: JSON-serialisable dictionary for ``--format json``.
         text: Human-readable text lines for ``--format text``.
+        exit_code: Process exit status code (defaults to ``EXIT_OK``).
     """
 
     command: str
     data: dict[str, object]
     text: str
+    exit_code: int = EXIT_OK
 
 
 def exit_code_for_error(error: ThemeCraftError) -> int:
@@ -69,7 +75,7 @@ def exit_code_for_error(error: ThemeCraftError) -> int:
 
 
 def emit_success(output: CommandOutput, fmt: OutputFormat) -> None:
-    """Write a successful command result to standard output.
+    """Write a rendered command result to standard output.
 
     Args:
         output: Structured and text command output.
@@ -77,7 +83,7 @@ def emit_success(output: CommandOutput, fmt: OutputFormat) -> None:
     """
     if fmt is OutputFormat.JSON:
         envelope: dict[str, object] = {
-            "ok": True,
+            "ok": output.exit_code == EXIT_OK,
             "command": output.command,
             "data": output.data,
         }
@@ -356,3 +362,146 @@ def format_deleted_profile(report: DeleteReport) -> CommandOutput:
     else:
         text = f"已删除方案 '{report.profile_id}'。"
     return CommandOutput(command="delete", data=data, text=text)
+
+
+def _serialize_issue(issue: ValidationIssue) -> dict[str, object]:
+    """Convert one :class:`ValidationIssue` to a JSON-ready dictionary."""
+    return {
+        "severity": issue.severity.value,
+        "code": issue.code,
+        "message": issue.message,
+        "field": issue.field,
+    }
+
+
+def format_export_report(report: ExportReport) -> CommandOutput:
+    """Build output for ``theme-craft export``.
+
+    Args:
+        report: Outcome of exporting a sanitized archive.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "profile_id": report.profile_id,
+        "output_path": str(report.output_path),
+        "archive_bytes": report.archive_bytes,
+        "entry_count": report.entry_count,
+        "sha256": report.sha256,
+        "included_wallpapers": list(report.included_wallpapers),
+        "sanitized_wallpapers": list(report.sanitized_wallpapers),
+    }
+    lines = [
+        f"已脱敏导出方案 '{report.profile_id}' -> {report.output_path}",
+        (
+            f"  归档大小：{report.archive_bytes} 字节"
+            f"（共 {report.entry_count} 项）"
+        ),
+        f"  SHA-256：{report.sha256}",
+    ]
+    if report.sanitized_wallpapers:
+        fields = ", ".join(report.sanitized_wallpapers)
+        lines.append(f"  隐私脱敏：已清空本机绝对路径壁纸字段（{fields}）")
+    if report.included_wallpapers:
+        bundled = ", ".join(report.included_wallpapers)
+        lines.append(f"  已打包壁纸：{bundled}")
+    return CommandOutput(command="export", data=data, text="\n".join(lines))
+
+
+def format_inspection_report(
+    report: ImportInspectionReport, *, dry_run: bool = True
+) -> CommandOutput:
+    """Build output for ``theme-craft import --dry-run``.
+
+    Args:
+        report: Read-only preflight inspection report.
+        dry_run: Whether invoked in ``--dry-run`` mode.
+
+    Returns:
+        Rendered command output (exit code 3 when ``is_safe`` is ``False``).
+    """
+    data: dict[str, object] = {
+        "dry_run": dry_run,
+        "archive_path": str(report.archive_path),
+        "is_safe": report.is_safe,
+        "profile_id": report.profile_id,
+        "manifest_id": report.manifest_id,
+        "name": report.name,
+        "author": report.author,
+        "description": report.description,
+        "version": report.version,
+        "file_count": report.file_count,
+        "total_uncompressed_bytes": report.total_uncompressed_bytes,
+        "archive_bytes": report.archive_bytes,
+        "target_exists": report.target_exists,
+        "target_locked": report.target_locked,
+        "installed_extensions": list(report.installed_extensions),
+        "missing_extensions": list(report.missing_extensions),
+        "errors": [_serialize_issue(issue) for issue in report.errors],
+        "warnings": [_serialize_issue(issue) for issue in report.warnings],
+    }
+    status = "通过（安全）" if report.is_safe else "未通过（已拦截）"
+    lines = [
+        f"[预检模式] 主题归档包：{report.archive_path}",
+        f"  安全状态：{status}",
+        f"  目标方案 ID：{report.profile_id or '（未知）'}",
+        f"  方案名称：{report.name or '（未知）'} (v{report.version or '?'})",
+        (
+            f"  预计解压：{report.file_count} 个文件，"
+            f"共 {report.total_uncompressed_bytes} 字节"
+        ),
+    ]
+    _append_inspection_notices(lines, report)
+    code = EXIT_OK if report.is_safe else EXIT_VALIDATION_ERROR
+    return CommandOutput(
+        command="import", data=data, text="\n".join(lines), exit_code=code
+    )
+
+
+def _append_inspection_notices(
+    lines: list[str], report: ImportInspectionReport
+) -> None:
+    """Append missing-extension, error and warning lines to ``lines``."""
+    if report.missing_extensions:
+        joined = ", ".join(report.missing_extensions)
+        lines.append(f"  缺失托管扩展：{joined}")
+    for err in report.errors:
+        lines.append(f"  x 错误（{err.code}）：{err.message}")
+    for warn in report.warnings:
+        lines.append(f"  ! 警告（{warn.code}）：{warn.message}")
+
+
+def format_import_report(report: ImportReport) -> CommandOutput:
+    """Build output for ``theme-craft import``.
+
+    Args:
+        report: Outcome of importing the theme archive.
+
+    Returns:
+        Rendered command output.
+    """
+    profile = report.profile
+    inspection = report.inspection
+    data: dict[str, object] = {
+        "dry_run": False,
+        "id": profile.profile_id,
+        "manifest_id": inspection.manifest_id,
+        "name": profile.name,
+        "author": profile.author,
+        "version": profile.version,
+        "overwritten": report.overwritten,
+        "renamed": report.renamed,
+        "file_count": inspection.file_count,
+        "total_uncompressed_bytes": inspection.total_uncompressed_bytes,
+        "missing_extensions": list(inspection.missing_extensions),
+        "warnings": [_serialize_issue(w) for w in inspection.warnings],
+    }
+    verb = "已覆盖导入" if report.overwritten else "已导入"
+    lines = [f"{verb}方案 '{profile.profile_id}'（{profile.name}）。"]
+    if inspection.missing_extensions:
+        joined = ", ".join(inspection.missing_extensions)
+        lines.append(
+            f"  ! 提示：本机未安装托管扩展 {joined}（应用时自动跳过）"
+        )
+    return CommandOutput(command="import", data=data, text="\n".join(lines))

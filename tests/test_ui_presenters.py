@@ -25,6 +25,7 @@ from theme_craft.errors import (
     InvalidProfileIdError,
     ManifestError,
     NoSnapshotError,
+    PackageError,
     ProfileExistsError,
     ProfileLockedError,
     ProfileNotFoundError,
@@ -33,21 +34,31 @@ from theme_craft.errors import (
     SwitchFailedError,
     SwitchInProgressError,
     ThemeCraftError,
+    UnsafePackageError,
     ValidationError,
 )
-from theme_craft.models import ALL_COMPONENTS, ThemeComponent
+from theme_craft.models import (
+    ALL_COMPONENTS,
+    ImportInspectionReport,
+    ThemeComponent,
+    ValidationIssue,
+)
 from theme_craft.ui.presenters import (
     ProfileRowViewModel,
+    build_import_preflight_view,
     build_import_security_view,
     build_my_profiles_view,
     build_profile_rows,
     build_store_view,
     build_switch_options,
+    default_export_filename,
     ensure_profile_deletable,
+    format_byte_size,
     format_error_feedback,
     list_component_choices,
     prepare_delete_profile,
     summarize_selected_components,
+    validate_import_target_form,
     validate_save_profile_form,
 )
 
@@ -271,6 +282,8 @@ def test_delete_protection_forbids_locked_and_warns_for_active(
         (ProfileNotFoundError("缺失"), "未找到"),
         (InvalidProfileIdError("bad id"), "ID"),
         (ManifestError("bad json"), "清单"),
+        (UnsafePackageError("zip slip"), "安全"),
+        (PackageError("corrupt zip"), "归档包"),
         (ValidationError("请至少勾选一项组件"), "至少勾选一项"),
         (SafetyViolationError("越界"), "安全"),
         (CommandTimeoutError("超时"), "超时"),
@@ -340,3 +353,86 @@ def test_ui_window_and_pages_import_without_display_connection() -> None:
     ):
         imported = importlib.import_module(mod_path)
         assert imported is not None
+
+
+def test_import_preflight_presenter_and_target_validation(
+    tmp_path: Path, app_paths: AppPaths, service: ThemeCraftService
+) -> None:
+    # U-05: Pure-Python preflight view model & target rename/overwrite rules.
+    assert default_export_filename("nord") == "nord.utheme.zip"
+    assert format_byte_size(512) == "512 B"
+    assert "KiB" in format_byte_size(4096)
+    assert "MiB" in format_byte_size(2 * 1024 * 1024)
+
+    ProfileStore(app_paths).create(
+        make_sample_profile("mac-light", name="Mac Light")
+    )
+    service.backup_native()
+    rows = build_profile_rows(service)
+    assert all(row.can_export is True for row in rows)
+
+    safe_report = ImportInspectionReport(
+        archive_path=tmp_path / "mac-light.utheme.zip",
+        is_safe=True,
+        profile_id="mac-light",
+        manifest_id="mac-light",
+        name="Mac Light V2",
+        author="bakaLeo",
+        description="精致浅色主题",
+        version="2.0.0",
+        file_count=4,
+        total_uncompressed_bytes=8192,
+        archive_bytes=2048,
+        target_exists=True,
+        missing_extensions=("arcmenu@arcmenu.com",),
+    )
+    vm = build_import_preflight_view(safe_report, rows)
+    assert vm.is_safe is True
+    assert vm.has_collision is True
+    assert vm.can_confirm is False
+    assert "已存在" in vm.collision_notice
+    assert any("ArcMenu" in label for label in vm.missing_extensions)
+
+    # Collision without overwrite is rejected; renaming or overwrite passes.
+    with pytest.raises(ProfileExistsError):
+        validate_import_target_form(
+            safe_report, "mac-light", overwrite=False, existing_profiles=rows
+        )
+    renamed = validate_import_target_form(
+        safe_report, "mac-light-v2", overwrite=False, existing_profiles=rows
+    )
+    assert renamed.target_id == "mac-light-v2"
+    assert renamed.overwrite is False
+
+    overwritten = validate_import_target_form(
+        safe_report, "mac-light", overwrite=True, existing_profiles=rows
+    )
+    assert overwritten.target_id == "mac-light"
+    assert overwritten.overwrite is True
+
+    # Locked profile ID and malformed IDs are always rejected.
+    with pytest.raises(ProfileLockedError):
+        validate_import_target_form(
+            safe_report,
+            NATIVE_PROFILE_ID,
+            overwrite=True,
+            existing_profiles=rows,
+        )
+    with pytest.raises(InvalidProfileIdError):
+        validate_import_target_form(safe_report, "Bad_ID")
+
+    # Unsafe archive disables confirmation and raises UnsafePackageError.
+    unsafe_report = ImportInspectionReport(
+        archive_path=tmp_path / "evil.utheme.zip",
+        is_safe=False,
+        errors=(
+            ValidationIssue.error("path-traversal", "检测到 ../evil 穿越"),
+        ),
+    )
+    unsafe_vm = build_import_preflight_view(unsafe_report, rows)
+    assert unsafe_vm.is_safe is False
+    assert unsafe_vm.can_confirm is False
+    assert unsafe_vm.status_badge == "已拦截"
+    assert "穿越" in unsafe_vm.blocking_reasons[0]
+    with pytest.raises(UnsafePackageError):
+        validate_import_target_form(unsafe_report, "safe-id")

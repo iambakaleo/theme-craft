@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -11,12 +13,17 @@ from gi.repository import Adw, Gtk  # noqa: E402
 from theme_craft.core.constants import NATIVE_PROFILE_ID  # noqa: E402
 from theme_craft.core.service import ThemeCraftService  # noqa: E402
 from theme_craft.models import (  # noqa: E402
+    ImportInspectionReport,
     NativeBaseline,
     SwitchOptions,
     SwitchReport,
 )
 from theme_craft.ui.context import UiContext  # noqa: E402
-from theme_craft.ui.dialogs import present_confirm_dialog  # noqa: E402
+from theme_craft.ui.dialogs import (  # noqa: E402
+    choose_import_archive_path,
+    present_confirm_dialog,
+    present_import_preflight_dialog,
+)
 from theme_craft.ui.presenters import build_import_security_view  # noqa: E402
 
 
@@ -50,6 +57,10 @@ class _ImportSecurityPageController:
             valign=Gtk.Align.CENTER,
         )
         self._emergency_btn.add_css_class("destructive-action")
+        self._import_btn = Gtk.Button(
+            label="选择归档包…",
+            valign=Gtk.Align.CENTER,
+        )
 
         self._assemble()
         if self._ctx is not None:
@@ -84,28 +95,23 @@ class _ImportSecurityPageController:
         guard_group.add(emergency_row)
         self.page.add(guard_group)
 
-        self.page.add(self._build_placeholder_group())
+        self.page.add(self._build_import_group())
         self.page.add(self._build_red_lines_group(view.red_lines))
         self.page.add(self._build_extensions_group(view.managed_extensions))
 
-    @staticmethod
-    def _build_placeholder_group() -> Adw.PreferencesGroup:
-        """Build the phase-two `.utheme.zip` import and proxy placeholder."""
+    def _build_import_group(self) -> Adw.PreferencesGroup:
+        """Build the active ``.utheme.zip`` import and proxy settings group."""
         group = Adw.PreferencesGroup(
-            title="本地主题包导入与网络代理（即将开放）",
-            description="第二期第 2 棒接入归档安全扫描预检与商店代理配置。",
+            title="本地主题包导入与网络代理",
+            description="先执行只读安全扫描与扩展兼容性预检，通过后再原子导入。",
         )
         import_row = Adw.ActionRow(
             title="导入本地主题包（.utheme.zip）",
-            subtitle="支持防路径穿越解包扫描、Manifest 校验与 GTK4 冲突预检",
+            subtitle="支持防路径穿越、防压缩炸弹、禁脚本扫描与重命名导入",
         )
         import_row.set_use_markup(False)
-        import_btn = Gtk.Button(
-            label="选择归档包…",
-            sensitive=False,
-            valign=Gtk.Align.CENTER,
-        )
-        import_row.add_suffix(import_btn)
+        self._import_btn.connect("clicked", self._on_import_clicked)
+        import_row.add_suffix(self._import_btn)
         group.add(import_row)
 
         proxy_row = Adw.ActionRow(
@@ -114,7 +120,7 @@ class _ImportSecurityPageController:
         )
         proxy_row.set_use_markup(False)
         proxy_badge = Gtk.Label(
-            label="第 2 棒预留",
+            label="商店阶段开放",
             valign=Gtk.Align.CENTER,
         )
         proxy_badge.add_css_class("caption")
@@ -259,6 +265,30 @@ class _ImportSecurityPageController:
             on_done=_done,
         )
 
+    def _on_import_clicked(self, _button: Gtk.Button) -> None:
+        """Select a ``.utheme.zip`` file and run read-only preflight."""
+        if self._ctx is None:
+            return
+        choose_import_archive_path(self._ctx, self._dispatch_preflight)
+
+    def _dispatch_preflight(self, archive_path: Path) -> None:
+        """Run ``service.inspect_package`` in background and show report."""
+        if self._ctx is None:
+            return
+        ctx = self._ctx
+
+        def _work() -> ImportInspectionReport:
+            return ctx.service.inspect_package(archive_path)
+
+        def _done(report: ImportInspectionReport) -> None:
+            present_import_preflight_dialog(ctx, report)
+
+        ctx.run_task(
+            f"正在安全预检「{archive_path.name}」",
+            _work,
+            on_done=_done,
+        )
+
     def _on_busy_changed(self, is_busy: bool, _label: str) -> None:
         """Disable action controls while a background operation runs."""
         self._sync_sensitivity(is_busy)
@@ -270,6 +300,7 @@ class _ImportSecurityPageController:
         self._rollback_switch.set_sensitive(allowed)
         self._baseline_btn.set_sensitive(allowed)
         self._emergency_btn.set_sensitive(allowed)
+        self._import_btn.set_sensitive(allowed)
 
 
 def build_import_security_page(
