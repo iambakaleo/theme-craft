@@ -2,20 +2,54 @@
 
 This module intentionally does not import ``gi`` so that headless CI
 runners without GTK 4 / Libadwaita installed can import and test every UI
-view transformation directly.
+view transformation, form validation and error mapping directly.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
+from theme_craft.core.constants import (
+    LOCKED_PROFILE_IDS,
+    PROFILE_ID_PATTERN,
+)
 from theme_craft.core.service import ThemeCraftService
 from theme_craft.core.store_api import (
     NullStoreProvider,
     StoreItem,
     ThemeStoreProvider,
 )
-from theme_craft.models import ProfileSummary
+from theme_craft.errors import (
+    AdapterError,
+    BaselineExistsError,
+    BaselineMissingError,
+    CommandFailedError,
+    CommandNotFoundError,
+    CommandTimeoutError,
+    Gtk4ConflictError,
+    InvalidProfileIdError,
+    ManifestError,
+    NoSnapshotError,
+    ProfileExistsError,
+    ProfileLockedError,
+    ProfileNotFoundError,
+    RollbackFailedError,
+    SafetyViolationError,
+    SwitchFailedError,
+    SwitchInProgressError,
+    ThemeCraftError,
+    ValidationError,
+)
+from theme_craft.models import (
+    ALL_COMPONENTS,
+    ProfileSummary,
+    SwitchOptions,
+    ThemeComponent,
+)
+
+_MAX_FORM_TEXT_LENGTH = 1024
+_MIN_PRINTABLE_CODEPOINT = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +65,8 @@ class ProfileRowViewModel:
         is_locked: Whether this profile is locked against edits/deletion.
         is_valid: Whether the underlying manifest passed validation.
         problem: Validation failure message when ``is_valid`` is ``False``.
+        can_apply: Whether this row's Apply button should be enabled.
+        can_delete: Whether this row's Delete button should be enabled.
     """
 
     profile_id: str
@@ -41,6 +77,8 @@ class ProfileRowViewModel:
     is_locked: bool
     is_valid: bool
     problem: str | None = None
+    can_apply: bool = True
+    can_delete: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,9 +133,11 @@ class ImportSecurityViewModel:
     Attributes:
         icon_name: Symbolic icon name for the status header.
         title: Page headline.
-        description: Summary of phase-one read-only status and phase-two plan.
+        description: Summary of safety guardrails and phase-two plan.
         red_lines: Hard-coded safety commitments from ``ThemeCraftService``.
         managed_extensions: Human-readable managed extension labels.
+        has_baseline: Whether ``ubuntu-native`` baseline has been captured.
+        active_profile_id: Currently active profile identifier, if any.
     """
 
     icon_name: str
@@ -105,6 +145,498 @@ class ImportSecurityViewModel:
     description: str
     red_lines: tuple[str, ...]
     managed_extensions: tuple[str, ...]
+    has_baseline: bool = False
+    active_profile_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentChoiceViewModel:
+    """Display metadata for one selectable :class:`ThemeComponent`.
+
+    Attributes:
+        component: Domain enum value.
+        label: Short localized component title.
+        description: Explanation of which settings belong to this group.
+    """
+
+    component: ThemeComponent
+    label: str
+    description: str
+
+
+@dataclass(frozen=True, slots=True)
+class SaveProfileRequest:
+    """Validated form payload for saving the current desktop as a profile.
+
+    Attributes:
+        profile_id: Validated canonical profile identifier.
+        name: Non-empty display name.
+        description: Optional clean description string.
+        update: Whether to overwrite an existing unlocked profile.
+    """
+
+    profile_id: str
+    name: str
+    description: str
+    update: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DeleteConfirmationViewModel:
+    """Dialog copy generated after verifying a profile may be deleted.
+
+    Attributes:
+        profile_id: Target profile identifier.
+        heading: Confirmation dialog title.
+        body: Confirmation warning message.
+        will_revert_to_native: ``True`` when deleting the active profile
+            requires switching back to ``ubuntu-native`` first.
+    """
+
+    profile_id: str
+    heading: str
+    body: str
+    will_revert_to_native: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ErrorFeedback:
+    """Localized user-facing error copy mapped from domain exceptions.
+
+    Attributes:
+        title: Short dialog headline.
+        detail: Friendly explanation and recovery guidance.
+        toast: Concise one-line message suitable for ``Adw.Toast``.
+    """
+
+    title: str
+    detail: str
+    toast: str
+
+
+COMPONENT_CHOICES: tuple[ComponentChoiceViewModel, ...] = (
+    ComponentChoiceViewModel(
+        ThemeComponent.THEME,
+        "主题与配色",
+        "GTK / Shell 主题、GTK4 资产、深浅色模式与强调色",
+    ),
+    ComponentChoiceViewModel(
+        ThemeComponent.ICONS,
+        "图标主题",
+        "系统应用与文件夹图标集",
+    ),
+    ComponentChoiceViewModel(
+        ThemeComponent.CURSOR,
+        "光标主题",
+        "鼠标指针外观样式（不修改指针大小）",
+    ),
+    ComponentChoiceViewModel(
+        ThemeComponent.WALLPAPER,
+        "桌面壁纸",
+        "浅色与深色模式桌面背景图片及缩放方式",
+    ),
+    ComponentChoiceViewModel(
+        ThemeComponent.FONTS,
+        "字体设置",
+        "界面字体、文档字体、等宽字体与窗口标题栏字体",
+    ),
+    ComponentChoiceViewModel(
+        ThemeComponent.LAYOUT,
+        "面板与窗口布局",
+        "窗口标题栏按钮位置与 Dock 面板停靠布局",
+    ),
+    ComponentChoiceViewModel(
+        ThemeComponent.EXTENSIONS,
+        "托管扩展启停",
+        "12 项视觉与面板托管扩展开关（不触碰日常工具扩展）",
+    ),
+)
+
+
+def list_component_choices() -> tuple[ComponentChoiceViewModel, ...]:
+    """Return ordered metadata for every selectable theme component.
+
+    Returns:
+        Tuple of all seven :class:`ComponentChoiceViewModel` definitions.
+    """
+    return COMPONENT_CHOICES
+
+
+def build_switch_options(
+    selected: Iterable[ThemeComponent],
+    *,
+    dry_run: bool = False,
+) -> SwitchOptions:
+    """Validate selected components and construct :class:`SwitchOptions`.
+
+    Args:
+        selected: Iterable of checked :class:`ThemeComponent` items.
+        dry_run: Whether to build dry-run options.
+
+    Returns:
+        Validated :class:`SwitchOptions`.
+
+    Raises:
+        ValidationError: If no component is selected.
+    """
+    components = frozenset(selected)
+    if not components:
+        raise ValidationError("请至少勾选一项要应用的主题组件。")
+    return SwitchOptions(components=components, dry_run=dry_run)
+
+
+def summarize_selected_components(
+    selected: Iterable[ThemeComponent],
+) -> str:
+    """Build a concise localized summary of checked components.
+
+    Args:
+        selected: Iterable of checked :class:`ThemeComponent` items.
+
+    Returns:
+        Human-readable summary line for UI subtitles.
+    """
+    components = frozenset(selected)
+    total = len(COMPONENT_CHOICES)
+    if not components:
+        return "当前范围：未勾选任何组件（请至少选择 1 项）"
+    if components == ALL_COMPONENTS:
+        return f"当前范围：全部组件（共 {total} 项）"
+    labels = [
+        item.label
+        for item in COMPONENT_CHOICES
+        if item.component in components
+    ]
+    joined = "、".join(labels)
+    return f"当前范围：{joined}（{len(labels)}/{total} 项）"
+
+
+def _validate_clean_form_text(
+    value: str, *, field_label: str, allow_empty: bool
+) -> str:
+    """Trim and validate a single-line form field against schema bounds."""
+    cleaned = value.strip()
+    if not cleaned and not allow_empty:
+        raise ValidationError(f"{field_label}不能为空。")
+    if len(cleaned) > _MAX_FORM_TEXT_LENGTH:
+        raise ValidationError(
+            f"{field_label}长度不能超过 {_MAX_FORM_TEXT_LENGTH} 个字符。"
+        )
+    if any(ord(ch) < _MIN_PRINTABLE_CODEPOINT for ch in cleaned):
+        raise ValidationError(f"{field_label}不能包含换行或控制字符。")
+    return cleaned
+
+
+def _is_row_locked(item: ProfileSummary | ProfileRowViewModel) -> bool:
+    """Extract the lock status from a summary or row view model."""
+    if item.profile_id in LOCKED_PROFILE_IDS:
+        return True
+    if isinstance(item, ProfileRowViewModel):
+        return item.is_locked
+    return item.locked
+
+
+def _check_existing_for_save(
+    profile_id: str,
+    *,
+    update: bool,
+    existing_profiles: Sequence[ProfileSummary | ProfileRowViewModel] | None,
+) -> None:
+    """Enforce lock, duplicate and update constraints against known rows."""
+    if profile_id in LOCKED_PROFILE_IDS:
+        raise ProfileLockedError(
+            f"方案「{profile_id}」为受保护的锁定方案，禁止创建或覆盖。"
+        )
+    if existing_profiles is None:
+        return
+    by_id = {item.profile_id: item for item in existing_profiles}
+    target = by_id.get(profile_id)
+    if target is not None and _is_row_locked(target):
+        raise ProfileLockedError(f"方案「{profile_id}」已锁定，禁止覆盖更新。")
+    if not update and target is not None:
+        raise ProfileExistsError(
+            f"方案「{profile_id}」已存在；"
+            "如需替换请勾选「覆盖更新已有自定义方案」。"
+        )
+    if update and target is None:
+        raise ProfileNotFoundError(
+            f"未找到已有自定义方案「{profile_id}」，无法执行覆盖更新。"
+        )
+
+
+def validate_save_profile_form(
+    raw_profile_id: str,
+    raw_name: str,
+    raw_description: str = "",
+    *,
+    update: bool = False,
+    existing_profiles: (
+        Sequence[ProfileSummary | ProfileRowViewModel] | None
+    ) = None,
+) -> SaveProfileRequest:
+    """Validate user inputs from the 'Save Current Desktop' dialog.
+
+    Args:
+        raw_profile_id: Candidate profile id entered by the user.
+        raw_name: Display name entered by the user.
+        raw_description: Optional description text.
+        update: Whether the user checked overwrite-existing mode.
+        existing_profiles: Optional snapshot of current profiles for
+            immediate collision and lock checks.
+
+    Returns:
+        Validated :class:`SaveProfileRequest`.
+
+    Raises:
+        InvalidProfileIdError: If ``raw_profile_id`` is empty or malformed.
+        ProfileLockedError: If targeting ``ubuntu-native`` or a locked item.
+        ProfileExistsError: If creating an already-existing id.
+        ProfileNotFoundError: If updating a non-existent id.
+        ValidationError: If ``raw_name`` is empty or text fields are invalid.
+    """
+    profile_id = raw_profile_id.strip()
+    if not profile_id or not PROFILE_ID_PATTERN.fullmatch(profile_id):
+        raise InvalidProfileIdError(
+            f"非法方案 ID {profile_id!r}：仅允许小写字母、数字和连字符"
+            "（1-64 位，且首尾不能为连字符）。"
+        )
+    _check_existing_for_save(
+        profile_id, update=update, existing_profiles=existing_profiles
+    )
+    name = _validate_clean_form_text(
+        raw_name, field_label="方案名称", allow_empty=False
+    )
+    description = _validate_clean_form_text(
+        raw_description, field_label="方案描述", allow_empty=True
+    )
+    return SaveProfileRequest(
+        profile_id=profile_id,
+        name=name,
+        description=description,
+        update=update,
+    )
+
+
+def ensure_profile_deletable(
+    profile_id: str, *, is_locked: bool = False
+) -> None:
+    """Verify that ``profile_id`` is not protected against deletion.
+
+    Args:
+        profile_id: Target profile identifier.
+        is_locked: Whether the profile's manifest marks it locked.
+
+    Raises:
+        ProfileLockedError: If ``profile_id`` is locked.
+    """
+    if is_locked or profile_id in LOCKED_PROFILE_IDS:
+        raise ProfileLockedError(
+            f"方案「{profile_id}」为锁定保护方案，禁止删除。"
+        )
+
+
+def prepare_delete_profile(
+    target: ProfileRowViewModel | ProfileSummary,
+) -> DeleteConfirmationViewModel:
+    """Validate deletion eligibility and build confirmation dialog copy.
+
+    Args:
+        target: Profile row or summary selected for deletion.
+
+    Returns:
+        Confirmation dialog view model.
+
+    Raises:
+        ProfileLockedError: If ``target`` is ``ubuntu-native`` or locked.
+    """
+    ensure_profile_deletable(
+        target.profile_id, is_locked=_is_row_locked(target)
+    )
+    title = (
+        target.title
+        if isinstance(target, ProfileRowViewModel)
+        else target.name
+    )
+    if target.is_active:
+        return DeleteConfirmationViewModel(
+            profile_id=target.profile_id,
+            heading=f"确认删除当前激活方案「{title}」？",
+            body=(
+                f"方案「{title}」（ID: {target.profile_id}）当前正在使用中。\n"
+                "确认删除后，系统将先自动切回 Ubuntu 原生方案"
+                "（ubuntu-native），再永久移除该方案。"
+            ),
+            will_revert_to_native=True,
+        )
+    return DeleteConfirmationViewModel(
+        profile_id=target.profile_id,
+        heading=f"确认删除方案「{title}」？",
+        body=(
+            f"即将永久删除方案「{title}」（ID: {target.profile_id}）"
+            "及其关联资产，此操作不可撤销。"
+        ),
+        will_revert_to_native=False,
+    )
+
+
+_ERROR_TEMPLATES: tuple[tuple[type[ThemeCraftError], str, str, str], ...] = (
+    (
+        Gtk4ConflictError,
+        "检测到 GTK4 配置文件冲突",
+        "检测到用户配置目录 gtk-4.0 中存在非本工具托管的自定义文件。"
+        "为保护您的个人文件，本次切换已中止且未覆盖任何配置。",
+        "GTK4 配置冲突：已保护现有用户文件并中止切换",
+    ),
+    (
+        ProfileLockedError,
+        "锁定方案受保护",
+        "Ubuntu 原生基线或锁定方案受安全红线保护，禁止删除或覆盖修改。",
+        "操作被拦截：锁定方案不可删除或覆盖",
+    ),
+    (
+        BaselineMissingError,
+        "尚未备份 Ubuntu 原生基线",
+        "执行此操作前需先建立锁定的原生桌面基线。请前往「导入与安全」页"
+        "点击「备份原生基线」后再试。",
+        "缺少原生基线：请先在「导入与安全」页完成基线备份",
+    ),
+    (
+        BaselineExistsError,
+        "Ubuntu 原生基线已存在",
+        "当前已存在锁定的原生桌面基线；如确需更新基线，请在确认提示中"
+        "选择覆盖重新捕获。",
+        "原生基线已存在，未执行覆盖",
+    ),
+    (
+        SwitchInProgressError,
+        "正在执行其他主题任务",
+        "另一个 Theme Craft 进程或后台任务正在持有事务锁，请稍候再试。",
+        "操作繁忙：另一个切换或备份任务正在进行中",
+    ),
+    (
+        NoSnapshotError,
+        "暂无可用的回滚快照",
+        "当前没有可撤销的上一次切换快照；如需恢复初始外观，可直接应用"
+        "「Ubuntu 原生」方案。",
+        "暂无可回滚的切换快照",
+    ),
+    (
+        ProfileExistsError,
+        "同名主题方案已存在",
+        "该方案 ID 已存在；如需替换现有自定义方案，请勾选"
+        "「覆盖更新已有自定义方案」。",
+        "方案 ID 已存在，请更换 ID 或勾选覆盖更新",
+    ),
+    (
+        ProfileNotFoundError,
+        "未找到指定的主题方案",
+        "目标方案不存在或已被删除，请刷新方案列表后重试。",
+        "未找到目标主题方案",
+    ),
+    (
+        InvalidProfileIdError,
+        "方案 ID 格式无效",
+        "方案 ID 只能包含小写字母、数字和连字符（1-64 位，首尾非连字符）。",
+        "方案 ID 格式不符合要求",
+    ),
+    (
+        ManifestError,
+        "方案清单校验未通过",
+        "主题方案的 manifest.json 损坏或包含不允许的字段，已拒绝加载。",
+        "方案清单损坏或校验失败",
+    ),
+    (
+        ValidationError,
+        "输入内容校验未通过",
+        "请根据提示检查所填写或勾选的参数后重试。",
+        "输入参数校验未通过",
+    ),
+    (
+        SafetyViolationError,
+        "触发安全红线拦截",
+        "所请求的操作触及系统安全边界，已被自动拦截。",
+        "操作触及安全红线，已被拦截",
+    ),
+    (
+        CommandTimeoutError,
+        "系统命令响应超时",
+        "调用桌面配置接口超时，请确认当前处于正常的 GNOME 桌面会话中。",
+        "桌面系统命令执行超时",
+    ),
+    (
+        CommandNotFoundError,
+        "缺少必要的系统桌面工具",
+        "未找到 gsettings、dconf 或 gnome-extensions 命令，"
+        "请确认运行在 Ubuntu GNOME 桌面环境中。",
+        "缺少 GNOME 系统命令行工具",
+    ),
+    (
+        CommandFailedError,
+        "桌面环境配置命令执行失败",
+        "调用 GNOME 配置或扩展接口返回非零状态，请查看下方详细错误信息。",
+        "桌面配置命令执行失败",
+    ),
+    (
+        AdapterError,
+        "桌面环境交互异常",
+        "读取或写入 GNOME 桌面配置时发生错误。",
+        "桌面环境交互失败",
+    ),
+)
+
+
+def _format_transaction_error(
+    error: SwitchFailedError | RollbackFailedError,
+) -> ErrorFeedback:
+    """Format transactional switch/rollback failures carrying ``step``."""
+    if isinstance(error, SwitchFailedError):
+        return ErrorFeedback(
+            title="主题切换失败（已自动回滚）",
+            detail=(
+                f"在步骤「{error.step}」遇到错误，已完成逆序回滚，"
+                f"桌面保持切换前状态。\n\n详情：{error}"
+            ),
+            toast=f"切换失败，已在步骤「{error.step}」后自动回滚",
+        )
+    return ErrorFeedback(
+        title="切换失败且自动回滚遇到异常",
+        detail=(
+            f"步骤「{error.step}」执行失败，且自动回滚未完全成功。"
+            "请前往「导入与安全」页执行紧急恢复。\n\n"
+            f"详情：{error}"
+        ),
+        toast="自动回滚异常，请前往「导入与安全」页执行紧急恢复",
+    )
+
+
+def format_error_feedback(error: BaseException) -> ErrorFeedback:
+    """Map any exception into localized Chinese UI feedback copy.
+
+    Args:
+        error: Raised domain or runtime exception.
+
+    Returns:
+        Structured :class:`ErrorFeedback` for ``Adw.Toast`` and dialogs.
+    """
+    if isinstance(error, (SwitchFailedError, RollbackFailedError)):
+        return _format_transaction_error(error)
+    message = str(error).strip()
+    for exc_type, title, guidance, toast in _ERROR_TEMPLATES:
+        if isinstance(error, exc_type):
+            if exc_type is ValidationError and message:
+                return ErrorFeedback(
+                    title=title,
+                    detail=message,
+                    toast=f"{toast}：{message}",
+                )
+            detail = f"{guidance}\n\n详情：{message}" if message else guidance
+            return ErrorFeedback(title=title, detail=detail, toast=toast)
+    detail = f"执行操作时发生错误：{message}" if message else "发生未知错误。"
+    return ErrorFeedback(
+        title="操作未能完成",
+        detail=detail,
+        toast=f"操作失败：{message}" if message else "操作失败",
+    )
 
 
 def build_profile_rows(
@@ -125,10 +657,11 @@ def build_profile_rows(
 
 def _to_profile_row(summary: ProfileSummary) -> ProfileRowViewModel:
     """Convert one :class:`ProfileSummary` into a row view model."""
+    is_locked = summary.locked or summary.profile_id in LOCKED_PROFILE_IDS
     badges: list[str] = []
     if summary.is_active:
         badges.append("当前")
-    if summary.locked:
+    if is_locked:
         badges.append("锁定")
     if not summary.is_valid:
         badges.append("损坏")
@@ -141,9 +674,11 @@ def _to_profile_row(summary: ProfileSummary) -> ProfileRowViewModel:
         subtitle=subtitle,
         badges=tuple(badges),
         is_active=summary.is_active,
-        is_locked=summary.locked,
+        is_locked=is_locked,
         is_valid=summary.is_valid,
         problem=summary.problem,
+        can_apply=summary.is_valid,
+        can_delete=not is_locked,
     )
 
 
@@ -165,8 +700,8 @@ def build_my_profiles_view(
             icon_name="folder-symbolic",
             title="暂无已保存的主题方案",
             description=(
-                "请先运行 theme-craft backup-native 备份并锁定 "
-                "Ubuntu 原生桌面基线。"
+                "请先前往「导入与安全」页备份原生基线，或运行 "
+                "theme-craft backup-native 锁定 Ubuntu 原生桌面。"
             ),
         )
         return MyProfilesViewModel(
@@ -196,7 +731,7 @@ def build_store_view(
         title="主题商店即将推出",
         description=(
             "在线主题浏览、SHA-256 校验与安全解包将在第二期提供；"
-            "当前第一期不发起任何网络请求。"
+            "当前离线模式不发起任何网络请求。"
         ),
     )
     return StorePageViewModel(
@@ -228,14 +763,25 @@ def build_import_security_view(
         if service is not None
         else ThemeCraftService.managed_extensions()
     )
+    has_baseline = (
+        service.has_native_baseline() if service is not None else False
+    )
+    active_id: str | None = None
+    if service is not None:
+        active_id = next(
+            (p.profile_id for p in service.list_profiles() if p.is_active),
+            None,
+        )
     labels = tuple(f"{ext.display_name} ({ext.uuid})" for ext in extensions)
     return ImportSecurityViewModel(
         icon_name="security-high-symbolic",
-        title="本地导入与安全边界",
+        title="安全保护、恢复与本地导入",
         description=(
-            "本地归档包导入与可视化预检将在第二期开放。"
+            "支持 15 秒自动回滚保护、原生基线备份与一键紧急恢复。"
             "Theme Craft 全程严格遵守以下安全红线："
         ),
         red_lines=red_lines,
         managed_extensions=labels,
+        has_baseline=has_baseline,
+        active_profile_id=active_id,
     )

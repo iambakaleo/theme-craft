@@ -124,6 +124,10 @@ class ThemeCraftService:
         active = self._state.load_state().active_profile_id
         return self._profiles.list_profiles(active)
 
+    def has_native_baseline(self) -> bool:
+        """Return whether the locked native desktop baseline exists."""
+        return self._baseline.exists()
+
     def get_profile(self, profile_id: str) -> ThemeProfile:
         """Load one profile.
 
