@@ -10,7 +10,10 @@ from pathlib import Path
 from theme_craft.cli.output import (
     CommandOutput,
     format_backup,
+    format_crash_log_report,
     format_deleted_profile,
+    format_desktop_report,
+    format_desktop_status,
     format_export_report,
     format_import_report,
     format_inspection_report,
@@ -26,6 +29,7 @@ from theme_craft.cli.output import (
 from theme_craft.core.service import ThemeCraftService
 from theme_craft.errors import ThemeCraftError, ValidationError
 from theme_craft.models import ALL_COMPONENTS, SwitchOptions
+from theme_craft.ui.presenters import resolve_gui_launch_options
 
 ServiceFactory = Callable[[], ThemeCraftService]
 
@@ -282,18 +286,99 @@ def handle_store(
     return format_store_config(settings, updated=has_mutation)
 
 
-def handle_gui(service_factory: ServiceFactory) -> int:
-    """Lazily import ``theme_craft.ui.app`` and launch the GTK4 window.
+def handle_desktop(
+    args: argparse.Namespace, service: ThemeCraftService
+) -> CommandOutput:
+    """Execute ``theme-craft desktop status|install|uninstall``.
 
     Args:
+        args: Parsed CLI arguments carrying ``desktop_action`` and flags.
+        service: Active facade instance.
+
+    Returns:
+        Rendered desktop integration status or mutation report.
+    """
+    action = str(args.desktop_action)
+    if action == "status":
+        return format_desktop_status(service.get_desktop_integration_status())
+
+    dry_run = bool(
+        getattr(args, "dry_run", False)
+        or getattr(args, "desktop_dry_run", False)
+    )
+    no_update_db = bool(
+        getattr(args, "no_update_db", False)
+        or getattr(args, "desktop_no_update_db", False)
+    )
+    update_db = not no_update_db
+    if action == "install":
+        report = service.install_desktop_integration(
+            exec_path=getattr(args, "exec_path", None),
+            update_databases=update_db,
+            dry_run=dry_run,
+        )
+        return format_desktop_report(report)
+
+    report = service.uninstall_desktop_integration(
+        update_databases=update_db,
+        dry_run=dry_run,
+    )
+    return format_desktop_report(report)
+
+
+def handle_crash_log(
+    args: argparse.Namespace, service: ThemeCraftService
+) -> CommandOutput:
+    """Execute ``theme-craft crash-log status|enable|disable|clear``.
+
+    Args:
+        args: Parsed CLI arguments carrying ``crash_log_action``.
+        service: Active facade instance.
+
+    Returns:
+        Rendered crash-log status or update report.
+    """
+    action = str(args.crash_log_action)
+    removed_count: int | None = None
+    if action == "enable":
+        settings = service.update_settings(crash_logging_enabled=True)
+    elif action == "disable":
+        settings = service.update_settings(crash_logging_enabled=False)
+    elif action == "clear":
+        removed_count = service.clear_crash_logs()
+        settings = service.get_settings()
+    else:
+        settings = service.get_settings()
+    return format_crash_log_report(
+        action,
+        enabled=settings.crash_logging_enabled,
+        logs_dir=service.paths.logs_dir,
+        logs=service.list_crash_logs(),
+        removed_count=removed_count,
+    )
+
+
+def handle_gui(
+    args: argparse.Namespace,
+    service_factory: ServiceFactory,
+) -> int:
+    """Validate GUI options, lazily import GTK4/Adw and launch the window.
+
+    Args:
+        args: Parsed CLI arguments carrying ``safe_mode`` and ``archive_path``.
         service_factory: Factory creating :class:`ThemeCraftService`.
 
     Returns:
         Application exit status code.
 
     Raises:
+        ValidationError: If ``archive_path`` or flag combination is invalid.
         ThemeCraftError: If PyGObject / GTK 4 / Libadwaita 1 is unavailable.
     """
+    options = resolve_gui_launch_options(
+        safe_mode=bool(getattr(args, "safe_mode", False)),
+        archive_path=getattr(args, "archive_path", None),
+    )
     try:
         from theme_craft.ui.app import run_gui  # noqa: PLC0415
     except (ImportError, ValueError) as error:
@@ -301,4 +386,8 @@ def handle_gui(service_factory: ServiceFactory) -> int:
             "无法加载 GTK 4 / Libadwaita 图形界面组件，请确认已安装 "
             f"python3-gi、gir1.2-gtk-4.0 与 gir1.2-adw-1：{error}"
         ) from error
-    return run_gui(service_factory=service_factory)
+    return run_gui(
+        service_factory=service_factory,
+        safe_mode=options.safe_mode,
+        archive_path=options.archive_path,
+    )

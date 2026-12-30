@@ -12,19 +12,21 @@ from theme_craft.models.packaging import ImportInspectionReport
 
 @dataclass(frozen=True, slots=True)
 class AppSettings:
-    """Persisted user settings for the theme store and HTTP proxy.
+    """Persisted user settings for the theme store, proxy and diagnostics.
 
     Attributes:
         schema_version: Settings JSON schema version (currently 1).
         store_source: ``builtin`` offline catalog or ``remote`` HTTPS URL.
         catalog_url: Custom remote ``index.json`` HTTPS URL (or ``""``).
         proxy_url: Optional ``http://`` or ``https://`` proxy URL (or ``""``).
+        crash_logging_enabled: Whether local sanitized crash logs are saved.
     """
 
     schema_version: int = 1
     store_source: StoreSource = StoreSource.BUILTIN
     catalog_url: str = ""
     proxy_url: str = ""
+    crash_logging_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)

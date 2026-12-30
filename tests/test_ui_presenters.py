@@ -51,10 +51,13 @@ from theme_craft.models import (
 )
 from theme_craft.ui.presenters import (
     ProfileRowViewModel,
+    build_desktop_integration_view,
+    build_diagnostics_view,
     build_import_preflight_view,
     build_import_security_view,
     build_my_profiles_view,
     build_profile_rows,
+    build_safe_mode_view,
     build_store_settings_view,
     build_store_view,
     build_switch_options,
@@ -63,9 +66,12 @@ from theme_craft.ui.presenters import (
     format_byte_size,
     format_download_progress,
     format_error_feedback,
+    inspect_activated_package,
     list_component_choices,
     prepare_delete_profile,
+    resolve_gui_launch_options,
     summarize_selected_components,
+    validate_gui_archive_argument,
     validate_import_target_form,
     validate_save_profile_form,
     validate_store_settings_form,
@@ -343,6 +349,10 @@ def test_headless_import_succeeds_without_gi(
     store_mod = importlib.import_module("theme_craft.core.store")
     settings_mod = importlib.import_module("theme_craft.core.settings_store")
     catalog_mod = importlib.import_module("theme_craft.core.builtin_catalog")
+    crash_mod = importlib.import_module("theme_craft.core.crash_log")
+    desktop_mod = importlib.import_module(
+        "theme_craft.core.desktop_integration"
+    )
 
     ctrl = countdown_mod.RollbackCountdownController(total_seconds=3)
     assert ctrl.start("demo").remaining_seconds == 3
@@ -353,6 +363,8 @@ def test_headless_import_succeeds_without_gi(
     assert hasattr(store_mod, "HttpStoreProvider")
     assert hasattr(settings_mod, "SettingsStore")
     assert len(catalog_mod.CURATED_SPECS) == 3
+    assert hasattr(crash_mod, "CrashLogManager")
+    assert hasattr(desktop_mod, "install_desktop_integration")
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning:gi.*")
@@ -371,6 +383,7 @@ def test_ui_window_and_pages_import_without_display_connection() -> None:
         "theme_craft.ui.pages.my_profiles",
         "theme_craft.ui.pages.theme_store",
         "theme_craft.ui.pages.import_security",
+        "theme_craft.ui.safe_window",
         "theme_craft.ui.window",
     ):
         imported = importlib.import_module(mod_path)
@@ -530,3 +543,95 @@ def test_store_cards_progress_and_settings_presenters(
             "builtin", "", "socks5://u:HiddenPass@127.0.0.1:1080"
         )
     assert "HiddenPass" not in str(exc_info.value)
+
+
+def test_safe_mode_diagnostics_and_desktop_presenters(
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+) -> None:
+    # U-07: Safe Mode 4 emergency actions + diagnostics & desktop view models.
+    initial_safe = build_safe_mode_view(service)
+    action_map = {a.action_id: a for a in initial_safe.actions}
+    assert tuple(action_map) == (
+        "rollback",
+        "restore-native",
+        "disable-extensions",
+        "continue-normal",
+    )
+    assert action_map["rollback"].enabled is False
+    assert action_map["restore-native"].enabled is False
+    assert action_map["disable-extensions"].enabled is True
+    assert action_map["disable-extensions"].requires_confirm is True
+    assert "disable-user-extensions" in (
+        action_map["disable-extensions"].confirm_body
+    )
+    assert action_map["continue-normal"].enabled is True
+    assert initial_safe.diagnostics.crash_logging_enabled is False
+    assert initial_safe.diagnostics.can_clear is False
+
+    # Capture baseline & switch profile -> rollback and restore-native enabled.
+    store = ProfileStore(app_paths)
+    store.create(make_sample_profile("mac-light", name="Mac Light"))
+    service.backup_native()
+    service.apply_profile("mac-light")
+
+    ready_safe = build_safe_mode_view(service)
+    ready_actions = {a.action_id: a for a in ready_safe.actions}
+    assert ready_actions["rollback"].enabled is True
+    assert ready_actions["restore-native"].enabled is True
+    assert ready_safe.active_profile_id == "mac-light"
+
+    # Desktop integration & diagnostics view transitions.
+    assert build_desktop_integration_view(None).can_install is False
+    assert build_diagnostics_view(None).can_clear is False
+
+    desk_before = build_desktop_integration_view(service)
+    assert desk_before.is_installed is False
+    assert desk_before.can_uninstall is False
+
+    service.install_desktop_integration(update_databases=False)
+    desk_after = build_desktop_integration_view(service)
+    assert desk_after.is_installed is True
+    assert desk_after.can_uninstall is True
+    assert desk_after.status_badge == "已注册"
+
+    service.update_settings(crash_logging_enabled=True)
+    service.record_crash(RuntimeError("ui error"))
+    diag_after = build_diagnostics_view(service)
+    assert diag_after.crash_logging_enabled is True
+    assert diag_after.log_count == 1
+    assert diag_after.can_clear is True
+
+
+def test_file_activation_presenter_preflights_without_silent_import(
+    tmp_path: Path,
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+) -> None:
+    # U-08: Double-clicking / passing archive_path ONLY preflights (no import).
+    ProfileStore(app_paths).create(
+        make_sample_profile("mac-light", name="Mac Light")
+    )
+    service.backup_native()
+    exported_zip = tmp_path / "exported.utheme.zip"
+    service.export_profile("mac-light", exported_zip)
+    service.delete_profile("mac-light")
+
+    opts = resolve_gui_launch_options(
+        safe_mode=False, archive_path=exported_zip
+    )
+    assert opts.archive_path == exported_zip.resolve()
+
+    preflight = inspect_activated_package(service, exported_zip)
+    assert preflight.is_safe is True
+    assert preflight.profile_id == "mac-light"
+    assert [p.profile_id for p in service.list_profiles()] == [
+        NATIVE_PROFILE_ID
+    ]
+
+    with pytest.raises(ValidationError):
+        validate_gui_archive_argument(tmp_path / "missing.utheme.zip")
+    with pytest.raises(ValidationError):
+        validate_gui_archive_argument(tmp_path)
+    with pytest.raises(ValidationError):
+        resolve_gui_launch_options(safe_mode=True, archive_path=exported_zip)

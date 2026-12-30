@@ -8,6 +8,7 @@ environments without PyGObject can safely import :mod:`theme_craft.ui`,
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 from theme_craft.core.service import ThemeCraftService
 from theme_craft.ui.countdown import (
@@ -77,16 +78,26 @@ def run_gui(
     service_factory: Callable[
         [], ThemeCraftService
     ] = ThemeCraftService.create_default,
+    *,
+    safe_mode: bool = False,
+    archive_path: Path | str | None = None,
 ) -> int:
     """Import the GTK application lazily and run the main loop.
 
     Args:
         argv: Optional GTK argument vector.
         service_factory: Factory constructing :class:`ThemeCraftService`.
+        safe_mode: Launch the minimal Safe Mode emergency window directly.
+        archive_path: Optional ``.utheme.zip`` path to preflight on startup.
 
     Returns:
         GTK application exit status.
     """
     from theme_craft.ui.app import run_gui as _run_gui  # noqa: PLC0415
 
-    return _run_gui(argv=argv, service_factory=service_factory)
+    return _run_gui(
+        argv=argv,
+        service_factory=service_factory,
+        safe_mode=safe_mode,
+        archive_path=archive_path,
+    )

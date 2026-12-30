@@ -6,6 +6,7 @@ import json
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from theme_craft.core.store_api import redact_proxy_url
 from theme_craft.errors import (
@@ -19,7 +20,10 @@ from theme_craft.errors import (
 )
 from theme_craft.models import (
     AppSettings,
+    CrashLogEntry,
     DeleteReport,
+    DesktopIntegrationReport,
+    DesktopIntegrationStatus,
     ExportReport,
     ImportInspectionReport,
     ImportReport,
@@ -701,3 +705,168 @@ def format_store_config(
     return CommandOutput(
         command="store config", data=data, text="\n".join(lines)
     )
+
+
+def format_desktop_status(status: DesktopIntegrationStatus) -> CommandOutput:
+    """Build output for ``theme-craft desktop status``.
+
+    Args:
+        status: Current user-level XDG desktop integration state.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "installed": status.is_installed,
+        "desktop_installed": status.desktop_installed,
+        "icon_installed": status.icon_installed,
+        "mime_installed": status.mime_installed,
+        "xdg_data_home": str(status.xdg_data_home),
+        "desktop_file": str(status.desktop_file),
+        "icon_file": str(status.icon_file),
+        "mime_file": str(status.mime_file),
+        "exec_path": status.exec_path,
+    }
+    overall = "已完整注册" if status.is_installed else "未完整注册"
+    lines = [
+        f"用户态桌面集成状态：{overall}",
+        f"  XDG 数据目录：{status.xdg_data_home}",
+        (
+            "  应用启动器："
+            f"{'已安装' if status.desktop_installed else '未安装'} "
+            f"({status.desktop_file})"
+        ),
+        (
+            f"  矢量图标：{'已安装' if status.icon_installed else '未安装'} "
+            f"({status.icon_file})"
+        ),
+        (
+            "  .utheme.zip 关联："
+            f"{'已安装' if status.mime_installed else '未安装'} "
+            f"({status.mime_file})"
+        ),
+    ]
+    if status.exec_path:
+        lines.append(f"  绑定命令：{status.exec_path}")
+    return CommandOutput(
+        command="desktop status", data=data, text="\n".join(lines)
+    )
+
+
+def format_desktop_report(report: DesktopIntegrationReport) -> CommandOutput:
+    """Build output for ``theme-craft desktop install|uninstall``.
+
+    Args:
+        report: Outcome of installing or uninstalling desktop integration.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "action": report.action,
+        "dry_run": report.dry_run,
+        "installed": report.status.is_installed,
+        "xdg_data_home": str(report.status.xdg_data_home),
+        "exec_command": report.exec_command,
+        "written_files": [str(path) for path in report.written_files],
+        "removed_files": [str(path) for path in report.removed_files],
+        "updated_databases": list(report.updated_databases),
+        "warnings": list(report.warnings),
+    }
+    lines = [_desktop_report_headline(report)]
+    for path in report.written_files:
+        lines.append(f"  + {path}")
+    for path in report.removed_files:
+        lines.append(f"  - {path}")
+    if report.updated_databases:
+        joined = ", ".join(report.updated_databases)
+        lines.append(f"  已刷新索引库：{joined}")
+    for warn in report.warnings:
+        lines.append(f"  ! 提示：{warn}")
+    return CommandOutput(
+        command=f"desktop {report.action}",
+        data=data,
+        text="\n".join(lines),
+    )
+
+
+def _desktop_report_headline(report: DesktopIntegrationReport) -> str:
+    """Build the headline sentence for ``desktop install|uninstall``."""
+    if report.action == "install":
+        if report.dry_run:
+            return "[预演模式] 将写入以下用户态桌面集成文件："
+        return "已完成用户态桌面快捷方式与 .utheme.zip 文件关联注册："
+    if report.dry_run:
+        return "[预演模式] 将移除以下用户态桌面集成文件："
+    if not report.removed_files:
+        return "当前未检测到已注册的用户态桌面集成文件（无需清理）。"
+    return "已卸载用户态桌面快捷方式与 .utheme.zip 文件关联："
+
+
+def format_crash_log_report(
+    action: str,
+    *,
+    enabled: bool,
+    logs_dir: Path,
+    logs: Sequence[CrashLogEntry],
+    removed_count: int | None = None,
+) -> CommandOutput:
+    """Build output for ``theme-craft crash-log status|enable|disable|clear``.
+
+    Args:
+        action: Executed verb (``status``, ``enable``, ``disable``, ``clear``).
+        enabled: Whether ``crash_logging_enabled`` is currently active.
+        logs_dir: Directory path where sanitized crash logs are stored.
+        logs: Currently retained crash log entries.
+        removed_count: Number of deleted log files for ``clear``.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "action": action,
+        "enabled": enabled,
+        "logs_dir": str(logs_dir),
+        "log_count": len(logs),
+        "logs": [
+            {
+                "name": entry.name,
+                "path": str(entry.path),
+                "size_bytes": entry.size_bytes,
+                "created_at": entry.created_at,
+            }
+            for entry in logs
+        ],
+    }
+    if removed_count is not None:
+        data["removed_count"] = removed_count
+
+    lines = [_crash_log_headline(action, enabled, removed_count)]
+    lines.append(f"  日志目录：{logs_dir}")
+    lines.append(f"  当前日志数：{len(logs)} 份（最多保留最近 5 份）")
+    for entry in logs:
+        lines.append(
+            f"  - {entry.name} ({entry.size_bytes} 字节, {entry.created_at})"
+        )
+    return CommandOutput(
+        command=f"crash-log {action}",
+        data=data,
+        text="\n".join(lines),
+    )
+
+
+def _crash_log_headline(
+    action: str,
+    enabled: bool,
+    removed_count: int | None,
+) -> str:
+    """Build the headline line for ``crash-log`` actions."""
+    if action == "enable":
+        return "已开启本地脱敏崩溃日志记录。"
+    if action == "disable":
+        return "已关闭本地脱敏崩溃日志记录（后续零写入）。"
+    if action == "clear":
+        count = removed_count or 0
+        return f"已清空本地脱敏崩溃日志（共清理 {count} 份）。"
+    state = "已开启" if enabled else "已关闭（默认）"
+    return f"本地脱敏崩溃日志状态：{state}"

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-theme-craft-package">
+    <comment>Theme Craft Theme Package</comment>
+    <comment xml:lang="zh_CN">Theme Craft 主题归档包</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.utheme.zip" weight="60"/>
+    <generic-icon name="io.github.iambakaleo.ThemeCraft"/>
+  </mime-type>
+</mime-info>

@@ -440,3 +440,167 @@ def test_cli_store_config_proxy_redaction_clear_and_https_guard(
     assert code_socks == EXIT_VALIDATION_ERROR
     socks_out = capsys.readouterr().out
     assert "Secret99" not in socks_out
+
+
+def test_cli_desktop_and_crash_log_commands_json_and_text(
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # C-14: desktop status/install/uninstall + crash-log lifecycle via CLI.
+    assert (
+        main(
+            ["desktop", "status", "--format", "json"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    st0 = json.loads(capsys.readouterr().out)
+    assert st0["data"]["installed"] is False
+
+    assert (
+        main(
+            [
+                "desktop",
+                "install",
+                "--dry-run",
+                "--exec-path",
+                "/opt/tc/bin/theme-craft",
+                "--format",
+                "json",
+            ],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    dry_inst = json.loads(capsys.readouterr().out)
+    assert dry_inst["data"]["dry_run"] is True
+    assert dry_inst["data"]["installed"] is False
+
+    assert (
+        main(
+            [
+                "desktop",
+                "install",
+                "--no-update-db",
+                "--exec-path",
+                "/opt/tc/bin/theme-craft",
+            ],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    assert "已完成用户态桌面快捷方式" in capsys.readouterr().out
+
+    assert (
+        main(
+            ["desktop", "uninstall", "--no-update-db", "--format", "json"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    uninst = json.loads(capsys.readouterr().out)
+    assert uninst["data"]["installed"] is False
+    assert len(uninst["data"]["removed_files"]) == 3
+
+    # crash-log status -> enable -> record -> status -> clear -> disable.
+    assert (
+        main(
+            ["crash-log", "enable", "--format", "json"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    en_out = json.loads(capsys.readouterr().out)
+    assert en_out["data"]["enabled"] is True
+
+    service.record_crash(RuntimeError("cli crash /home/bob/a.py"))
+    assert (
+        main(
+            ["crash-log", "status", "--format", "json"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    st_log = json.loads(capsys.readouterr().out)
+    assert st_log["data"]["log_count"] == 1
+    assert str(app_paths.logs_dir) == st_log["data"]["logs_dir"]
+
+    assert (
+        main(["crash-log", "clear"], service_factory=lambda: service)
+        == EXIT_OK
+    )
+    assert "共清理 1 份" in capsys.readouterr().out
+
+    assert (
+        main(
+            ["crash-log", "disable", "--format", "json"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    dis_out = json.loads(capsys.readouterr().out)
+    assert dis_out["data"]["enabled"] is False
+
+
+def test_cli_gui_safe_mode_and_archive_argument_without_gi(
+    tmp_path: Path,
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # C-15: gui --safe-mode & gui <archive.utheme.zip> parse & validate cleanly
+    # in headless environments without importing gi.
+    from types import SimpleNamespace
+
+    ProfileStore(app_paths).create(make_sample_profile("mac-light"))
+    archive = tmp_path / "mac-light.utheme.zip"
+    service.export_profile("mac-light", archive)
+
+    # Validation failures occur before gi import and return exit code 3.
+    bad_ext = tmp_path / "notes.txt"
+    bad_ext.write_text("hi", encoding="utf-8")
+    assert (
+        main(
+            ["--format", "json", "gui", str(bad_ext)],
+            service_factory=lambda: service,
+        )
+        == EXIT_VALIDATION_ERROR
+    )
+    err_ext = json.loads(capsys.readouterr().out)
+    assert err_ext["error"]["type"] == "ValidationError"
+
+    assert (
+        main(
+            ["--format", "json", "gui", "--safe-mode", str(archive)],
+            service_factory=lambda: service,
+        )
+        == EXIT_VALIDATION_ERROR
+    )
+    capsys.readouterr()
+
+    # Stub theme_craft.ui.app without gi to verify parsed options forwarded.
+    invocations: list[dict[str, object]] = []
+
+    def _fake_run_gui(**kwargs: object) -> int:
+        invocations.append(dict(kwargs))
+        return EXIT_OK
+
+    fake_app_mod = SimpleNamespace(run_gui=_fake_run_gui)
+    monkeypatch.setitem(
+        __import__("sys").modules, "theme_craft.ui.app", fake_app_mod
+    )
+
+    assert (
+        main(["gui", "--safe-mode"], service_factory=lambda: service)
+        == EXIT_OK
+    )
+    assert invocations[-1]["safe_mode"] is True
+    assert invocations[-1]["archive_path"] is None
+
+    assert (
+        main(["gui", str(archive)], service_factory=lambda: service) == EXIT_OK
+    )
+    assert invocations[-1]["safe_mode"] is False
+    assert invocations[-1]["archive_path"] == archive.resolve()

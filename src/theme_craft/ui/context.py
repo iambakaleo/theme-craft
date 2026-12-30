@@ -55,7 +55,12 @@ class UiContext:
         self._service = service
         self._parent = parent_widget
         self._toast_overlay = toast_overlay
-        self._runner = BackgroundTaskRunner(schedule_on_gtk_main)
+        self._runner = BackgroundTaskRunner(
+            schedule_on_gtk_main,
+            error_logger=lambda err, lbl: service.record_crash(
+                err, context=f"ui_task:{lbl}"
+            ),
+        )
         self._refresh_hooks: list[Callable[[], None]] = []
         self.auto_rollback_enabled = True
 

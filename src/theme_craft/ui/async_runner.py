@@ -7,16 +7,16 @@ back to the GTK main loop through an injected ``main_scheduler`` (such as
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import threading
 from collections.abc import Callable
 from typing import TypeVar
 
-from theme_craft.errors import ThemeCraftError
-
 ResultT = TypeVar("ResultT")
 MainScheduler = Callable[[Callable[[], None]], None]
 BusyListener = Callable[[bool, str], None]
+ErrorLogger = Callable[[BaseException, str], None]
 
 
 class BackgroundTaskRunner:
@@ -26,14 +26,22 @@ class BackgroundTaskRunner:
     notifies UI listeners whenever the busy state changes.
     """
 
-    def __init__(self, main_scheduler: MainScheduler) -> None:
+    def __init__(
+        self,
+        main_scheduler: MainScheduler,
+        *,
+        error_logger: ErrorLogger | None = None,
+    ) -> None:
         """Create the task runner.
 
         Args:
             main_scheduler: Function scheduling a zero-argument callback on
                 the UI main thread.
+            error_logger: Optional callback recording background exceptions
+                (for example ``ThemeCraftService.record_crash``).
         """
         self._schedule_main = main_scheduler
+        self._error_logger = error_logger
         self._lock = threading.Lock()
         self._busy = False
         self._label = ""
@@ -88,7 +96,7 @@ class BackgroundTaskRunner:
         self._notify_busy(True, label)
         worker = threading.Thread(
             target=self._run_worker,
-            args=(work, on_success, on_error),
+            args=(label, work, on_success, on_error),
             daemon=True,
         )
         worker.start()
@@ -96,6 +104,7 @@ class BackgroundTaskRunner:
 
     def _run_worker(
         self,
+        label: str,
         work: Callable[[], ResultT],
         on_success: Callable[[ResultT], None],
         on_error: Callable[[BaseException], None],
@@ -103,7 +112,10 @@ class BackgroundTaskRunner:
         """Execute ``work`` off the main thread and schedule completion."""
         try:
             result = work()
-        except (ThemeCraftError, OSError, ValueError, RuntimeError) as error:
+        except Exception as error:  # noqa: BLE001 - worker boundary
+            if self._error_logger is not None:
+                with contextlib.suppress(Exception):
+                    self._error_logger(error, label)
             self._schedule_main(
                 functools.partial(self._finish_error, error, on_error)
             )

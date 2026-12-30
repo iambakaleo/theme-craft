@@ -38,11 +38,22 @@ class GnomeSystemAdapter:
         self._runner: CommandRunner = runner or SubprocessRunner()
         self._supported: dict[str, bool] = {}
 
+    @property
+    def command_runner(self) -> CommandRunner:
+        """Return the configured argument-list command runner."""
+        return self._runner
+
     # -- helpers -----------------------------------------------------------
 
-    def _run_checked(self, argv: Sequence[str]) -> CommandResult:
+    def _run_checked(
+        self, argv: Sequence[str], *, input_text: str | None = None
+    ) -> CommandResult:
         """Run ``argv`` and raise :class:`CommandFailedError` on failure."""
-        result = self._runner.run(argv)
+        result = (
+            self._runner.run(argv)
+            if input_text is None
+            else self._runner.run(argv, input_text=input_text)
+        )
         if not result.succeeded:
             raise CommandFailedError(
                 result.argv, result.returncode, result.stderr
@@ -100,6 +111,45 @@ class GnomeSystemAdapter:
         else:
             argv = ["gsettings", "set", self._schema_of(key), key.key, text]
         self._run_checked(argv)
+
+    def write_settings_batch(
+        self, items: Sequence[tuple[SettingKey, SettingValue]]
+    ) -> None:
+        """Atomically load a same-directory batch via ``dconf load``."""
+        if not items:
+            return
+        if len(items) == 1:
+            key, value = items[0]
+            self.write_setting(key, value)
+            return
+        prefix = self._batch_dconf_prefix(items)
+        lines = ["[/]"]
+        for key, value in items:
+            leaf = key.dconf_path.rsplit("/", 1)[1]
+            encoded = format_gvariant(value, key.value_type)
+            lines.append(f"{leaf}={encoded}")
+        payload = "\n".join(lines) + "\n"
+        self._run_checked(["dconf", "load", prefix], input_text=payload)
+
+    @staticmethod
+    def _batch_dconf_prefix(
+        items: Sequence[tuple[SettingKey, SettingValue]],
+    ) -> str:
+        """Validate ``items`` keys and return their shared dconf dir."""
+        prefix: str | None = None
+        for key, _value in items:
+            ensure_key_allowed(key)
+            parent, _leaf = key.dconf_path.rsplit("/", 1)
+            current = f"{parent}/"
+            if prefix is None:
+                prefix = current
+            elif current != prefix:
+                raise AdapterError(
+                    f"批量写入仅支持同目录 dconf 键：{prefix} != {current}"
+                )
+        if prefix is None or not prefix.startswith("/"):
+            raise AdapterError("批量写入缺少有效的 dconf 目录前缀")
+        return prefix
 
     def reset_setting(self, key: SettingKey) -> None:
         """Reset a whitelisted key to its default."""

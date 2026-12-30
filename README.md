@@ -36,7 +36,10 @@ src/theme_craft/
 | 用途 | 默认路径 |
 |---|---|
 | 方案仓库 | `$XDG_DATA_HOME/theme-craft/profiles/<id>/manifest.json` |
+| 商店与诊断设置 | `$XDG_DATA_HOME/theme-craft/settings.json` |
+| 用户态桌面集成 | `$XDG_DATA_HOME/{applications,icons/hicolor/scalable/apps,mime/packages}` |
 | 当前状态 | `$XDG_STATE_HOME/theme-craft/state.json` |
+| 脱敏崩溃日志 | `$XDG_STATE_HOME/theme-craft/logs/crash-*.log`（默认关闭零写入，最多保留 5 份） |
 | 原生基线归档 | `$XDG_STATE_HOME/theme-craft/baseline/native.json` 及 `*.dconf` |
 | 最近一次回滚快照 | `$XDG_STATE_HOME/theme-craft/rollback/last.json` |
 | GTK4 托管追踪清单 | `$XDG_STATE_HOME/theme-craft/gtk4-managed.json` |
@@ -45,16 +48,39 @@ src/theme_craft/
 
 ---
 
-## 一键安装（即将推出）
+## 原生桌面安装与 `.deb` 构建
 
-> **第二期规划占位**：原生 `.deb` 安装包与 GitHub Releases 一键安装命令将在第二期正式发布时提供（打包模板已预置于 [`packaging/`](packaging/)）：
->
-> ```bash
-> # [Phase 2 占位 — 暂未发布]
-> # sudo apt install ./theme-craft_<version>_all.deb
-> ```
->
-> 当前第一期请按下方的「本地开发指南」在虚拟环境中运行与体验。
+### 1. 零 `sudo` 纯用户态桌面集成（推荐开发环境与便携运行）
+
+无需任何管理员权限，即可将 Theme Craft 启动器图标、右键「安全模式启动」快捷菜单与 `.utheme.zip` 双击关联注册到当前用户的 `$XDG_DATA_HOME`（默认 `~/.local/share/`）：
+
+```bash
+# 查看当前用户态桌面集成状态
+.venv/bin/theme-craft desktop status
+
+# 预演待写入路径（零写入）或正式注册桌面图标与 .utheme.zip 双击关联
+.venv/bin/theme-craft desktop install --dry-run
+.venv/bin/theme-craft desktop install
+
+# 一键卸载用户态桌面快捷方式与 MIME 关联（零残留）
+.venv/bin/theme-craft desktop uninstall
+```
+
+注册完成后：
+- 在 GNOME 应用网格中即可搜索并打开 **Theme Craft**（右键应用图标可选择 **「安全模式启动」**）；
+- 在文件管理器（Files / Nautilus）中双击任意 `.utheme.zip` 主题包，将自动唤起主窗口并执行**只读安全预检**，展示「主题包导入安全预检报告」弹窗（绝不跳过预检静默导入）。
+
+### 2. 无 `sudo` 本地构建标准 `.deb` 软件包
+
+使用纯 Python 标准库构建脚本 [`packaging/build_deb.py`](packaging/build_deb.py)，全程基于 `dpkg-deb --root-owner-group --build` 生成 Debian 安装包，构建过程无需 `sudo`：
+
+```bash
+# 仅生成 Debian 规范暂存目录树（适用于无 dpkg-deb 的 CI 校验）
+.venv/bin/python packaging/build_deb.py --stage-only --output-dir ./dist
+
+# 生成完整的 theme-craft_<version>_all.deb 安装包
+.venv/bin/python packaging/build_deb.py --output-dir ./dist
+```
 
 ---
 
@@ -101,9 +127,16 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/theme-craft import ./my-theme.utheme.zip --dry-run
 .venv/bin/theme-craft import ./my-theme.utheme.zip --id my-theme-copy
 
-# 启动 GTK4 / Libadwaita 图形界面
+# 启动 GTK4 / Libadwaita 图形界面（常规模式 / 双击预检打开主题包 / 安全模式急救台）
 .venv/bin/theme-craft gui
-# 或：.venv/bin/python -m theme_craft.ui
+.venv/bin/theme-craft gui ./my-theme.utheme.zip
+.venv/bin/theme-craft gui --safe-mode
+
+# 管理本地脱敏崩溃日志（默认关闭零写入；开启后自动脱敏代理凭据与主目录路径）
+.venv/bin/theme-craft crash-log status
+.venv/bin/theme-craft crash-log enable
+.venv/bin/theme-craft crash-log clear
+.venv/bin/theme-craft crash-log disable
 ```
 
 ### 4. 安全沙箱试运行（不触碰真实 `~/.config/gtk-4.0` 与本地数据）
@@ -125,9 +158,10 @@ THEME_CRAFT_GTK4_DIR="$SANDBOX_DIR/gtk-4.0" \
 代码遵循 CS50 规范与严格 Ruff 规则（PEP 8、行宽 79、McCabe ≤ 8、完整类型注解、Google docstring）：
 
 ```bash
-.venv/bin/python -m compileall -q src
-.venv/bin/ruff check src
-.venv/bin/ruff format --check src
+.venv/bin/python -m compileall -q src tests packaging
+.venv/bin/ruff check src tests packaging
+.venv/bin/ruff format --check src tests packaging
+.venv/bin/pytest -v
 ```
 
 更多目录边界、安全红线与扩展池规则请参阅 [`AGENTS.md`](AGENTS.md)。

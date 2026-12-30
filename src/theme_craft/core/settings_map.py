@@ -8,7 +8,10 @@ from enum import Enum
 from pathlib import Path
 from typing import TypeVar
 
-from theme_craft.core.constants import APPEARANCE_KEYS
+from theme_craft.core.constants import (
+    APPEARANCE_KEYS,
+    EMERGENCY_DISABLE_USER_EXTENSIONS_KEY,
+)
 from theme_craft.core.validation import (
     resolve_wallpaper_uri,
     validate_wallpaper_uri,
@@ -20,6 +23,7 @@ from theme_craft.models.settings import (
     DockSettings,
     FontSettings,
     LayoutSettings,
+    SettingKey,
     SettingValue,
     WallpaperSettings,
 )
@@ -222,3 +226,17 @@ def desired_settings(
             value = resolve_wallpaper_uri(value, profile_dir)
         desired[key.key_id] = value
     return desired
+
+
+def emergency_disable_extensions_setting(
+    *, disabled: bool = True
+) -> tuple[SettingKey, bool]:
+    """Return the whitelisted GNOME Shell user-extensions fuse key and value.
+
+    Args:
+        disabled: ``True`` to disable all GNOME Shell user extensions.
+
+    Returns:
+        Tuple of ``(EMERGENCY_DISABLE_USER_EXTENSIONS_KEY, disabled)``.
+    """
+    return (EMERGENCY_DISABLE_USER_EXTENSIONS_KEY, bool(disabled))

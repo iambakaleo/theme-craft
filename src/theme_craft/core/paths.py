@@ -15,6 +15,7 @@ from theme_craft.core.constants import (
     GTK4_DIR_ENV_VAR,
     GTK4_MANIFEST_FILE_NAME,
     LOCK_FILE_NAME,
+    LOGS_DIR_NAME,
     PROFILES_DIR_NAME,
     ROLLBACK_DIR_NAME,
     ROLLBACK_FILE_NAME,
@@ -145,6 +146,16 @@ class AppPaths:
     def txn_dir(self) -> Path:
         """Parent directory of per-transaction staging directories."""
         return self.state_dir / TXN_DIR_NAME
+
+    @property
+    def xdg_data_home(self) -> Path:
+        """Parent ``$XDG_DATA_HOME`` directory containing ``data_dir``."""
+        return self.data_dir.parent
+
+    @property
+    def logs_dir(self) -> Path:
+        """Directory holding sanitized crash log files."""
+        return self.state_dir / LOGS_DIR_NAME
 
     @property
     def lock_file(self) -> Path:

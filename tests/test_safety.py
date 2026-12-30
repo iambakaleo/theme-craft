@@ -14,8 +14,11 @@ from fakes import (
 )
 from theme_craft.adapters.runner import SubprocessRunner
 from theme_craft.core.constants import (
+    ALLOWED_KEYS,
     APPEARANCE_KEYS,
     ARCHIVE_DCONF_PATHS,
+    EMERGENCY_DISABLE_USER_EXTENSIONS_KEY,
+    EMERGENCY_KEYS,
     EXTENSION_UUID_PATTERN,
     FORBIDDEN_DCONF_PREFIXES,
     FORBIDDEN_KEYS,
@@ -82,10 +85,12 @@ def _imported_modules(tree: ast.AST) -> set[str]:
 def test_whitelist_keys_and_archives_disjoint_from_blacklists() -> None:
     # S-01: Whitelisted keys & archive paths have zero overlap with blacklists.
     assert len(APPEARANCE_KEYS) == 19
-    key_ids = [key.key_id for key in APPEARANCE_KEYS]
+    assert len(EMERGENCY_KEYS) == 1
+    assert EMERGENCY_DISABLE_USER_EXTENSIONS_KEY in EMERGENCY_KEYS
+    key_ids = [key.key_id for key in ALLOWED_KEYS]
     assert len(key_ids) == len(set(key_ids))
 
-    for key in APPEARANCE_KEYS:
+    for key in ALLOWED_KEYS:
         assert key.key not in FORBIDDEN_KEYS
         assert not key.dconf_path.startswith(FORBIDDEN_DCONF_PREFIXES)
         ensure_key_allowed(key)
