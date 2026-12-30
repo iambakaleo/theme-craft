@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Theme Craft
+Name[zh_CN]=Theme Craft 主题工坊
+Comment=Safe, transactional desktop theme switcher for Ubuntu (GNOME)
+Comment[zh_CN]=面向 Ubuntu (GNOME) 的安全事务式桌面主题切换工具
+Exec=@BINDIR@/theme-craft gui
+Icon=io.github.theme_craft.ThemeCraft
+Terminal=false
+Categories=GTK;GNOME;Settings;DesktopSettings;
+Keywords=theme;appearance;gtk4;gnome;wallpaper;icons;
+Keywords[zh_CN]=主题;外观;壁纸;图标;桌面;
+StartupNotify=true
+StartupWMClass=io.github.theme_craft.ThemeCraft

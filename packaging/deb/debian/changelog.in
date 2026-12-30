@@ -1,0 +1,5 @@
+theme-craft (@VERSION@-1) @DISTRO@; urgency=medium
+
+  * Initial Debian package template for Theme Craft @VERSION@.
+
+ -- bakaLeo <289225478+iambakaleo@users.noreply.github.com>  @DATE@

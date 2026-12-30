@@ -1,0 +1,31 @@
+Source: theme-craft
+Section: gnome
+Priority: optional
+Maintainer: bakaLeo <289225478+iambakaleo@users.noreply.github.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-python,
+ pybuild-plugin-pyproject,
+ python3-all (>= 3.10),
+ python3-setuptools (>= 64)
+Standards-Version: 4.7.0
+Homepage: https://github.com/iambakaleo/theme-craft
+Rules-Requires-Root: no
+
+Package: theme-craft
+Architecture: all
+Depends:
+ ${misc:Depends},
+ ${python3:Depends},
+ dconf-cli,
+ gir1.2-adw-1,
+ gir1.2-gtk-4.0,
+ gnome-shell,
+ gsettings-desktop-schemas,
+ python3 (>= 3.10),
+ python3-gi
+Description: Safe, transactional desktop theme switcher for Ubuntu (GNOME)
+ Theme Craft manages declarative desktop appearance profiles on Ubuntu
+ GNOME sessions with automatic native baseline locking, managed-only
+ extension toggling, tracked GTK4 asset deployment, and transactional
+ rollback on failure.

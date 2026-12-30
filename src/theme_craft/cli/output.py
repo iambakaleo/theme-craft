@@ -1,0 +1,358 @@
+"""Text and JSON rendering plus exit-code mapping for the CLI."""
+
+from __future__ import annotations
+
+import json
+import sys
+from dataclasses import dataclass
+
+from theme_craft.errors import (
+    ProfileLockedError,
+    RollbackFailedError,
+    SafetyViolationError,
+    SwitchFailedError,
+    ThemeCraftError,
+    ValidationError,
+)
+from theme_craft.models import (
+    DeleteReport,
+    NativeBaseline,
+    OutputFormat,
+    PlannedAction,
+    ProfileSummary,
+    StatusReport,
+    SwitchReport,
+    ThemeProfile,
+)
+
+EXIT_OK = 0
+EXIT_GENERAL_ERROR = 1
+EXIT_USAGE_ERROR = 2
+EXIT_VALIDATION_ERROR = 3
+EXIT_SWITCH_ROLLED_BACK = 4
+EXIT_ROLLBACK_FAILED = 5
+
+
+@dataclass(frozen=True, slots=True)
+class CommandOutput:
+    """Rendered payload returned by a CLI subcommand handler.
+
+    Attributes:
+        command: Subcommand name (for example ``list`` or ``apply``).
+        data: JSON-serialisable dictionary for ``--format json``.
+        text: Human-readable text lines for ``--format text``.
+    """
+
+    command: str
+    data: dict[str, object]
+    text: str
+
+
+def exit_code_for_error(error: ThemeCraftError) -> int:
+    """Map a domain error to its documented CLI exit code.
+
+    Args:
+        error: The raised :class:`ThemeCraftError`.
+
+    Returns:
+        Exit status code (1, 3, 4 or 5).
+    """
+    if isinstance(error, RollbackFailedError):
+        return EXIT_ROLLBACK_FAILED
+    if isinstance(error, SwitchFailedError):
+        return EXIT_SWITCH_ROLLED_BACK
+    if isinstance(
+        error, (ValidationError, SafetyViolationError, ProfileLockedError)
+    ):
+        return EXIT_VALIDATION_ERROR
+    return EXIT_GENERAL_ERROR
+
+
+def emit_success(output: CommandOutput, fmt: OutputFormat) -> None:
+    """Write a successful command result to standard output.
+
+    Args:
+        output: Structured and text command output.
+        fmt: Selected output format.
+    """
+    if fmt is OutputFormat.JSON:
+        envelope: dict[str, object] = {
+            "ok": True,
+            "command": output.command,
+            "data": output.data,
+        }
+        print(json.dumps(envelope, ensure_ascii=False), file=sys.stdout)
+        return
+    if output.text:
+        print(output.text, file=sys.stdout)
+
+
+def emit_error(
+    error: ThemeCraftError,
+    fmt: OutputFormat,
+    command: str | None = None,
+) -> None:
+    """Render a domain error according to ``fmt``.
+
+    Args:
+        error: The error to report.
+        fmt: Selected output format.
+        command: Active subcommand name, if already parsed.
+    """
+    if fmt is OutputFormat.JSON:
+        payload: dict[str, object] = {
+            "type": type(error).__name__,
+            "message": str(error),
+        }
+        if isinstance(error, (SwitchFailedError, RollbackFailedError)):
+            payload["step"] = error.step
+            payload["rolled_back"] = error.rolled_back
+        envelope: dict[str, object] = {"ok": False, "error": payload}
+        if command is not None:
+            envelope["command"] = command
+        print(json.dumps(envelope, ensure_ascii=False), file=sys.stdout)
+        return
+    print(f"错误：{error}", file=sys.stderr)
+
+
+def format_profile_list(profiles: list[ProfileSummary]) -> CommandOutput:
+    """Build output for ``theme-craft list``.
+
+    Args:
+        profiles: Profile summaries ordered with native first.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "profiles": [
+            {
+                "id": item.profile_id,
+                "name": item.name,
+                "locked": item.locked,
+                "is_active": item.is_active,
+                "is_valid": item.is_valid,
+                "problem": item.problem,
+            }
+            for item in profiles
+        ]
+    }
+    if not profiles:
+        text = (
+            "暂无已保存的主题方案。"
+            "请先运行 'theme-craft backup-native' 备份原生桌面基线。"
+        )
+        return CommandOutput(command="list", data=data, text=text)
+    lines = [_format_profile_line(item) for item in profiles]
+    return CommandOutput(command="list", data=data, text="\n".join(lines))
+
+
+def _format_profile_line(item: ProfileSummary) -> str:
+    """Format one profile summary row for text output."""
+    badges: list[str] = []
+    if item.is_active:
+        badges.append("当前")
+    if item.locked:
+        badges.append("锁定")
+    if not item.is_valid:
+        badges.append("损坏")
+    suffix = f" [{', '.join(badges)}]" if badges else ""
+    line = f"- {item.profile_id}  {item.name}{suffix}"
+    if item.problem:
+        return f"{line}\n    问题：{item.problem}"
+    return line
+
+
+def format_status(report: StatusReport) -> CommandOutput:
+    """Build output for ``theme-craft status``.
+
+    Args:
+        report: Aggregated desktop and store status.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "active_profile_id": report.active_profile_id,
+        "last_switch_at": report.last_switch_at,
+        "shell_version": report.shell_version,
+        "baseline_captured_at": report.baseline_captured_at,
+        "snapshot_available": report.snapshot_available,
+        "extensions": [
+            {
+                "uuid": ext.uuid,
+                "installed": ext.installed,
+                "enabled": ext.enabled,
+                "managed": ext.managed,
+            }
+            for ext in report.extensions
+        ],
+        "gtk4_entries": [
+            {
+                "name": entry.name,
+                "kind": entry.kind.value,
+                "link_target": entry.link_target,
+                "sha256": entry.sha256,
+            }
+            for entry in report.gtk4_entries
+        ],
+        "warnings": list(report.warnings),
+    }
+    installed = sum(1 for ext in report.extensions if ext.installed)
+    enabled = sum(1 for ext in report.extensions if ext.enabled)
+    lines = [
+        f"当前激活方案：{report.active_profile_id or '（未设置）'}",
+        f"上次切换时间：{report.last_switch_at or '（无）'}",
+        f"GNOME Shell：{report.shell_version or '（未检测到）'}",
+        f"原生基线时间：{report.baseline_captured_at or '（尚未备份）'}",
+        f"回滚快照状态：{'可用' if report.snapshot_available else '无'}",
+        (
+            f"托管扩展状态：已启用 {enabled} / "
+            f"已安装 {installed} / 共 {len(report.extensions)}"
+        ),
+        f"GTK4 托管项：{len(report.gtk4_entries)} 项",
+    ]
+    for warning in report.warnings:
+        lines.append(f"警告：{warning}")
+    return CommandOutput(command="status", data=data, text="\n".join(lines))
+
+
+def format_backup(baseline: NativeBaseline) -> CommandOutput:
+    """Build output for ``theme-craft backup-native``.
+
+    Args:
+        baseline: Captured native baseline.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "captured_at": baseline.captured_at,
+        "shell_version": baseline.shell_version,
+        "settings_count": len(baseline.settings),
+        "enabled_managed_extensions": sorted(
+            baseline.enabled_managed_extensions
+        ),
+    }
+    text = (
+        "已捕获并锁定原生桌面基线（ubuntu-native），"
+        f"时间：{baseline.captured_at}"
+    )
+    return CommandOutput(command="backup-native", data=data, text=text)
+
+
+def format_switch_report(
+    report: SwitchReport, *, command: str = "apply"
+) -> CommandOutput:
+    """Build output for ``apply`` or ``rollback``.
+
+    Args:
+        report: Switch execution or dry-run report.
+        command: ``apply`` or ``rollback``.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "profile_id": report.plan.profile_id,
+        "dry_run": report.dry_run,
+        "executed_actions": report.executed_actions,
+        "previous_profile_id": report.previous_profile_id,
+        "actions": [_serialize_action(a) for a in report.plan.actions],
+        "warnings": [
+            {
+                "severity": issue.severity.value,
+                "code": issue.code,
+                "message": issue.message,
+                "field": issue.field,
+            }
+            for issue in report.plan.warnings
+        ],
+    }
+    lines = [_switch_headline(report, command)]
+    for action in report.plan.actions:
+        detail = action.description or _action_summary(action)
+        lines.append(f"  - [{action.kind.value}] {action.target}: {detail}")
+    for issue in report.plan.warnings:
+        lines.append(f"  ! 警告（{issue.code}）：{issue.message}")
+    return CommandOutput(command=command, data=data, text="\n".join(lines))
+
+
+def _serialize_action(action: PlannedAction) -> dict[str, object]:
+    """Convert a planned action into a JSON-ready dictionary."""
+    return {
+        "kind": action.kind.value,
+        "target": action.target,
+        "before": action.before,
+        "after": action.after,
+        "description": action.description,
+    }
+
+
+def _switch_headline(report: SwitchReport, command: str) -> str:
+    """Build the first summary line for ``apply`` or ``rollback``."""
+    target = report.plan.profile_id
+    if report.dry_run:
+        count = len(report.plan.actions)
+        return f"[预演模式] 切换到方案 '{target}' 的计划（共 {count} 步）："
+    if command == "rollback":
+        return (
+            f"已回滚到上一状态（目标方案：{target}，"
+            f"共执行 {report.executed_actions} 步）。"
+        )
+    return f"已切换到方案 '{target}'（共执行 {report.executed_actions} 步）。"
+
+
+def _action_summary(action: PlannedAction) -> str:
+    """Fallback text when an action carries no explicit description."""
+    if action.before is not None or action.after is not None:
+        return f"{action.before!r} -> {action.after!r}"
+    return action.kind.value
+
+
+def format_saved_profile(
+    profile: ThemeProfile, *, updated: bool
+) -> CommandOutput:
+    """Build output for ``theme-craft save``.
+
+    Args:
+        profile: Newly created or updated profile.
+        updated: Whether ``--update`` was used.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "id": profile.profile_id,
+        "name": profile.name,
+        "description": profile.description,
+        "updated": updated,
+        "created_at": profile.created_at,
+        "updated_at": profile.updated_at,
+    }
+    verb = "已更新" if updated else "已保存新"
+    text = f"{verb}方案 '{profile.profile_id}'（{profile.name}）。"
+    return CommandOutput(command="save", data=data, text=text)
+
+
+def format_deleted_profile(report: DeleteReport) -> CommandOutput:
+    """Build output for ``theme-craft delete``.
+
+    Args:
+        report: Outcome of deleting the profile.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "profile_id": report.profile_id,
+        "reverted_to_native": report.reverted_to_native,
+    }
+    if report.reverted_to_native:
+        text = (
+            f"方案 '{report.profile_id}' 为当前激活方案，"
+            "已先回退到原生方案并完成删除。"
+        )
+    else:
+        text = f"已删除方案 '{report.profile_id}'。"
+    return CommandOutput(command="delete", data=data, text=text)

@@ -1,0 +1,13 @@
+#!/usr/bin/make -f
+
+export PYBUILD_NAME = theme_craft
+
+%:
+	dh $@ --with python3 --buildsystem=pybuild
+
+override_dh_auto_install:
+	dh_auto_install
+	install -d debian/theme-craft/usr/share/applications
+	sed 's|@BINDIR@|/usr/bin|g' \
+		packaging/desktop/io.github.theme_craft.ThemeCraft.desktop.in \
+		> debian/theme-craft/usr/share/applications/io.github.theme_craft.ThemeCraft.desktop

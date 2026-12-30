@@ -1,0 +1,641 @@
+"""Transactional theme switching engine.
+
+Order of a switch (each step pushes an undo action on success)::
+
+    preflight -> [capture baseline] -> save rollback snapshot
+    -> disable enabled managed extensions -> stage/replace GTK4 assets
+    -> write/reset appearance keys -> enable installed target extensions
+    -> commit state
+
+Planning (:meth:`ThemeSwitcher.plan`) is read-only and produces the exact
+:class:`SwitchPlan` that execution walks through, so ``--dry-run`` shows
+precisely what a real run would do. If any step fails, the undo stack is
+unwound in reverse order and :class:`SwitchFailedError` is raised; if an
+undo fails too, :class:`RollbackFailedError` is raised and the persisted
+snapshot remains available for ``theme-craft rollback``.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import NoReturn
+
+from theme_craft.adapters.base import SystemAdapter
+from theme_craft.core.backup import (
+    NativeBaselineManager,
+    enabled_managed_extensions,
+    read_appearance_settings,
+)
+from theme_craft.core.constants import (
+    APPEARANCE_KEYS,
+    APPEARANCE_KEYS_BY_ID,
+    MANAGED_EXTENSION_UUIDS,
+    NATIVE_PROFILE_ID,
+)
+from theme_craft.core.fs import exclusive_lock, utc_timestamp
+from theme_craft.core.gtk4_manager import Gtk4Manager
+from theme_craft.core.paths import AppPaths
+from theme_craft.core.profile_store import ProfileStore
+from theme_craft.core.settings_map import desired_settings
+from theme_craft.core.state_store import StateStore
+from theme_craft.core.validation import require_valid_profile_id
+from theme_craft.errors import (
+    BaselineMissingError,
+    Gtk4ConflictError,
+    ManifestError,
+    RollbackFailedError,
+    SwitchFailedError,
+    ThemeCraftError,
+)
+from theme_craft.models.enums import ActionKind, Gtk4Mode, ThemeComponent
+from theme_craft.models.options import SwitchOptions
+from theme_craft.models.profile import Gtk4Assets, ThemeProfile
+from theme_craft.models.results import (
+    PlannedAction,
+    SwitchPlan,
+    SwitchReport,
+    ValidationIssue,
+)
+from theme_craft.models.settings import SettingKey, SettingValue
+from theme_craft.models.state import AppState, Gtk4Entry, RollbackSnapshot
+
+ROLLBACK_LABEL = "rollback"
+
+
+@dataclass(frozen=True, slots=True)
+class Gtk4Install:
+    """GTK4 step that deploys a profile's assets."""
+
+    assets: Gtk4Assets
+    source_root: Path
+
+    def entry_names(self) -> tuple[str, ...]:
+        """Return the names this step will create."""
+        if self.assets.mode is Gtk4Mode.NONE:
+            return ()
+        return self.assets.entries
+
+
+@dataclass(frozen=True, slots=True)
+class Gtk4Restore:
+    """GTK4 step that recreates entries recorded in a snapshot."""
+
+    preserved_dir: Path
+    entries: tuple[Gtk4Entry, ...]
+
+    def entry_names(self) -> tuple[str, ...]:
+        """Return the names this step will create."""
+        return tuple(entry.name for entry in self.entries)
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchTarget:
+    """Fully resolved description of the desired end state.
+
+    Attributes:
+        label: Profile id (or ``rollback``) shown in plans.
+        new_active_id: Active profile id to record on commit.
+        settings: ``key_id -> value``; ``None`` means reset.
+        extensions: Managed extensions to enable; ``None`` skips the
+            extension steps entirely.
+        gtk4: GTK4 step; ``None`` skips the GTK4 steps entirely.
+        needs_baseline: Capture the native baseline first.
+    """
+
+    label: str
+    new_active_id: str | None
+    settings: Mapping[str, SettingValue | None]
+    extensions: tuple[str, ...] | None
+    gtk4: Gtk4Install | Gtk4Restore | None
+    needs_baseline: bool = False
+
+
+@dataclass(slots=True)
+class _Transaction:
+    """Mutable bookkeeping of one running switch."""
+
+    target: SwitchTarget
+    staging_dir: Path
+    snapshot: RollbackSnapshot | None = None
+    staged: tuple[Gtk4Entry, ...] = ()
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class _Undo:
+    """One compensating action on the undo stack."""
+
+    step: str
+    action: Callable[[], None]
+    only_if_clean: bool = False
+
+
+_Handler = Callable[[PlannedAction, _Transaction], _Undo | None]
+
+
+class ThemeSwitcher:
+    """Plan and execute transactional theme switches."""
+
+    def __init__(
+        self,
+        *,
+        paths: AppPaths,
+        adapter: SystemAdapter,
+        store: ProfileStore,
+        baseline: NativeBaselineManager,
+        gtk4: Gtk4Manager,
+        state: StateStore,
+    ) -> None:
+        """Wire the switcher to its collaborators.
+
+        Args:
+            paths: Application paths.
+            adapter: System adapter (all desktop access goes through it).
+            store: Profile store.
+            baseline: Native baseline manager.
+            gtk4: GTK4 asset manager.
+            state: State and snapshot store.
+        """
+        self._paths = paths
+        self._adapter = adapter
+        self._store = store
+        self._baseline = baseline
+        self._gtk4 = gtk4
+        self._state = state
+        self._handlers: dict[ActionKind, _Handler] = {
+            ActionKind.CAPTURE_BASELINE: self._do_capture_baseline,
+            ActionKind.SAVE_SNAPSHOT: self._do_save_snapshot,
+            ActionKind.DISABLE_EXTENSION: self._do_disable_extension,
+            ActionKind.STAGE_GTK4: self._do_stage_gtk4,
+            ActionKind.INSTALL_GTK4: self._do_install_gtk4,
+            ActionKind.WRITE_SETTING: self._do_write_setting,
+            ActionKind.RESET_SETTING: self._do_reset_setting,
+            ActionKind.ENABLE_EXTENSION: self._do_enable_extension,
+            ActionKind.COMMIT_STATE: self._do_commit,
+        }
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def plan(self, profile_id: str, options: SwitchOptions) -> SwitchPlan:
+        """Return the plan for switching to ``profile_id`` (read-only).
+
+        Args:
+            profile_id: Target profile id.
+            options: Switch options.
+
+        Returns:
+            The ordered plan.
+        """
+        return self._build_plan(self._profile_target(profile_id, options))
+
+    def apply(self, profile_id: str, options: SwitchOptions) -> SwitchReport:
+        """Switch to ``profile_id`` (or only plan it when ``dry_run``).
+
+        Args:
+            profile_id: Target profile id.
+            options: Switch options.
+
+        Returns:
+            The switch report.
+
+        Raises:
+            InvalidProfileIdError: For malformed ids, before any effect.
+            SwitchFailedError: If a step failed and was rolled back.
+            RollbackFailedError: If the rollback failed as well.
+        """
+        require_valid_profile_id(profile_id)
+        previous = self._state.load_state().active_profile_id
+        if options.dry_run:
+            plan = self.plan(profile_id, options)
+            return SwitchReport(plan, True, 0, previous)
+        with exclusive_lock(self._paths.lock_file):
+            target = self._profile_target(profile_id, options)
+            return self._execute(target, self._build_plan(target), previous)
+
+    def plan_rollback(self) -> SwitchPlan:
+        """Return the plan that restores the last snapshot (read-only).
+
+        Raises:
+            NoSnapshotError: If no snapshot exists.
+        """
+        snapshot = self._state.load_snapshot()
+        return self._build_plan(self._snapshot_target(snapshot))
+
+    def rollback_last(self) -> SwitchReport:
+        """Restore the state saved before the last successful switch.
+
+        Returns:
+            The switch report.
+
+        Raises:
+            NoSnapshotError: If no snapshot exists.
+        """
+        previous = self._state.load_state().active_profile_id
+        with exclusive_lock(self._paths.lock_file):
+            target = self._snapshot_target(self._state.load_snapshot())
+            return self._execute(target, self._build_plan(target), previous)
+
+    # ------------------------------------------------------------------
+    # Target resolution (read-only)
+    # ------------------------------------------------------------------
+
+    def _profile_target(
+        self, profile_id: str, options: SwitchOptions
+    ) -> SwitchTarget:
+        """Resolve a profile and options into a :class:`SwitchTarget`."""
+        require_valid_profile_id(profile_id)
+        is_native = profile_id == NATIVE_PROFILE_ID
+        has_baseline = self._baseline.exists()
+        if not has_baseline and (is_native or not options.auto_backup):
+            raise BaselineMissingError(
+                "尚未备份原生桌面基线，请先运行 'theme-craft backup-native'"
+            )
+        profile = self._store.load(profile_id)
+        profile_dir = self._store.profile_dir(profile_id)
+        if is_native:
+            settings = self._native_settings(options.components)
+        else:
+            settings = desired_settings(
+                profile, options.components, profile_dir
+            )
+        return SwitchTarget(
+            label=profile_id,
+            new_active_id=profile_id,
+            settings=settings,
+            extensions=(
+                profile.extensions
+                if options.includes(ThemeComponent.EXTENSIONS)
+                else None
+            ),
+            gtk4=(
+                self._gtk4_install(profile, profile_dir)
+                if options.includes(ThemeComponent.THEME)
+                else None
+            ),
+            needs_baseline=not has_baseline,
+        )
+
+    def _native_settings(
+        self, components: frozenset[ThemeComponent]
+    ) -> dict[str, SettingValue | None]:
+        """Return exact baseline values for the selected components."""
+        baseline = self._baseline.load()
+        return {
+            key_id: value
+            for key_id, value in baseline.settings.items()
+            if APPEARANCE_KEYS_BY_ID[key_id].component in components
+        }
+
+    def _gtk4_install(
+        self, profile: ThemeProfile, profile_dir: Path
+    ) -> Gtk4Install:
+        """Validate the profile's GTK4 sources and build the step."""
+        self._gtk4.check_sources(profile.gtk4, profile_dir).raise_if_invalid(
+            ManifestError
+        )
+        source_root = profile_dir
+        if profile.gtk4.mode is not Gtk4Mode.NONE:
+            source_root = self._gtk4.source_root(profile_dir, profile.gtk4)
+        return Gtk4Install(profile.gtk4, source_root)
+
+    def _snapshot_target(self, snapshot: RollbackSnapshot) -> SwitchTarget:
+        """Build the target that restores ``snapshot``."""
+        gtk4: Gtk4Restore | None = None
+        if snapshot.gtk4_entries != self._gtk4.managed_entries():
+            preserved = self._paths.rollback_gtk4_dir
+            entries = self._gtk4.restorable_entries(
+                preserved, snapshot.gtk4_entries
+            )
+            gtk4 = Gtk4Restore(preserved, entries)
+        return SwitchTarget(
+            label=ROLLBACK_LABEL,
+            new_active_id=snapshot.previous_profile_id,
+            settings=dict(snapshot.settings),
+            extensions=tuple(sorted(snapshot.enabled_managed_extensions)),
+            gtk4=gtk4,
+        )
+
+    # ------------------------------------------------------------------
+    # Planning (read-only)
+    # ------------------------------------------------------------------
+
+    def _build_plan(self, target: SwitchTarget) -> SwitchPlan:
+        """Compute the ordered list of actions for ``target``."""
+        warnings: list[ValidationIssue] = []
+        actions: list[PlannedAction] = []
+        if target.needs_baseline:
+            actions.append(
+                PlannedAction(
+                    ActionKind.CAPTURE_BASELINE,
+                    NATIVE_PROFILE_ID,
+                    description="首次切换前自动备份原生桌面基线",
+                )
+            )
+        actions.append(
+            PlannedAction(
+                ActionKind.SAVE_SNAPSHOT,
+                ROLLBACK_LABEL,
+                description="保存回滚快照",
+            )
+        )
+        disables, enables = self._plan_extensions(target, warnings)
+        actions.extend(disables)
+        actions.extend(self._plan_gtk4(target))
+        actions.extend(self._plan_settings(target, warnings))
+        actions.extend(enables)
+        actions.append(
+            PlannedAction(
+                ActionKind.COMMIT_STATE,
+                target.new_active_id or "",
+                description="记录当前激活方案",
+            )
+        )
+        return SwitchPlan(target.label, tuple(actions), tuple(warnings))
+
+    def _plan_extensions(
+        self, target: SwitchTarget, warnings: list[ValidationIssue]
+    ) -> tuple[list[PlannedAction], list[PlannedAction]]:
+        """Plan disabling the managed pool and enabling target extensions."""
+        if target.extensions is None:
+            return [], []
+        disables = [
+            PlannedAction(
+                ActionKind.DISABLE_EXTENSION, uuid, description="禁用托管扩展"
+            )
+            for uuid in sorted(enabled_managed_extensions(self._adapter))
+        ]
+        installed = self._adapter.list_installed_extensions()
+        enables: list[PlannedAction] = []
+        for uuid in target.extensions:
+            if uuid not in MANAGED_EXTENSION_UUIDS:
+                warnings.append(_warning("unmanaged-extension", uuid))
+            elif uuid not in installed:
+                warnings.append(_warning("extension-missing", uuid))
+            else:
+                enables.append(
+                    PlannedAction(
+                        ActionKind.ENABLE_EXTENSION,
+                        uuid,
+                        description="启用目标方案扩展",
+                    )
+                )
+        return disables, enables
+
+    def _plan_gtk4(self, target: SwitchTarget) -> list[PlannedAction]:
+        """Plan staging old and deploying new GTK4 entries."""
+        if target.gtk4 is None:
+            return []
+        names = target.gtk4.entry_names()
+        conflicts = self._gtk4.check_conflicts(names)
+        if not conflicts.is_valid:
+            messages = "; ".join(issue.message for issue in conflicts.errors)
+            raise Gtk4ConflictError(messages)
+        actions: list[PlannedAction] = []
+        managed = self._gtk4.managed_entries()
+        if managed:
+            actions.append(
+                PlannedAction(
+                    ActionKind.STAGE_GTK4,
+                    ",".join(entry.name for entry in managed),
+                    description="暂存旧的托管 GTK4 资产",
+                )
+            )
+        if names:
+            actions.append(
+                PlannedAction(
+                    ActionKind.INSTALL_GTK4,
+                    ",".join(names),
+                    description="部署 GTK4 资产",
+                )
+            )
+        return actions
+
+    def _plan_settings(
+        self, target: SwitchTarget, warnings: list[ValidationIssue]
+    ) -> list[PlannedAction]:
+        """Plan writes/resets for keys whose value actually changes."""
+        actions: list[PlannedAction] = []
+        for key in APPEARANCE_KEYS:
+            if key.key_id not in target.settings:
+                continue
+            if not self._adapter.is_setting_supported(key):
+                warnings.append(_warning("unsupported-key", key.key_id))
+                continue
+            desired = target.settings[key.key_id]
+            current = self._adapter.read_setting(key)
+            if current == desired:
+                continue
+            kind = (
+                ActionKind.RESET_SETTING
+                if desired is None
+                else ActionKind.WRITE_SETTING
+            )
+            actions.append(
+                PlannedAction(kind, key.key_id, before=current, after=desired)
+            )
+        return actions
+
+    # ------------------------------------------------------------------
+    # Execution
+    # ------------------------------------------------------------------
+
+    def _execute(
+        self, target: SwitchTarget, plan: SwitchPlan, previous: str | None
+    ) -> SwitchReport:
+        """Run every planned action; roll back on the first failure."""
+        txn = _Transaction(target, self._state.new_transaction_dir())
+        undo_stack: list[_Undo] = []
+        step = "preflight"
+        try:
+            for action in plan.actions:
+                step = action.kind.value
+                undo = self._handlers[action.kind](action, txn)
+                if undo is not None:
+                    undo_stack.append(undo)
+        except Exception as error:  # noqa: BLE001 - converted below
+            self._rollback(undo_stack, txn, step, error)
+        extra = tuple(
+            ValidationIssue.warning("post-switch", message)
+            for message in [*txn.warnings, *self._finish(txn)]
+        )
+        final_plan = dataclasses.replace(plan, warnings=plan.warnings + extra)
+        return SwitchReport(final_plan, False, len(plan.actions), previous)
+
+    def _rollback(
+        self,
+        undo_stack: list[_Undo],
+        txn: _Transaction,
+        step: str,
+        error: Exception,
+    ) -> NoReturn:
+        """Unwind ``undo_stack`` in reverse and raise the right error."""
+        failures: list[Exception] = []
+        for undo in reversed(undo_stack):
+            if undo.only_if_clean and failures:
+                continue
+            try:
+                undo.action()
+            except Exception as undo_error:  # noqa: BLE001 - keep unwinding
+                failures.append(undo_error)
+        if failures:
+            raise RollbackFailedError(step, error, failures) from error
+        self._gtk4.discard_staging(txn.staging_dir)
+        raise SwitchFailedError(step, str(error)) from error
+
+    def _finish(self, txn: _Transaction) -> list[str]:
+        """Keep staged GTK4 entries for ``rollback``; return warnings."""
+        try:
+            if txn.target.gtk4 is None:
+                self._gtk4.discard_staging(txn.staging_dir)
+            else:
+                self._gtk4.preserve_staging(
+                    txn.staging_dir, self._paths.rollback_gtk4_dir
+                )
+        except (OSError, ThemeCraftError) as error:
+            return [f"无法保留回滚用的 GTK4 资产：{error}"]
+        return []
+
+    # -- handlers -----------------------------------------------------------
+
+    def _do_capture_baseline(
+        self, _action: PlannedAction, _txn: _Transaction
+    ) -> _Undo | None:
+        """Capture the native baseline (kept even if the switch fails)."""
+        self._baseline.capture(force=False)
+        return None
+
+    def _do_save_snapshot(
+        self, _action: PlannedAction, txn: _Transaction
+    ) -> _Undo:
+        """Persist a snapshot of the current state before any change."""
+        previous_raw = self._state.read_snapshot_raw()
+        snapshot = RollbackSnapshot(
+            snapshot_id=self._state.new_snapshot_id(),
+            created_at=utc_timestamp(),
+            previous_profile_id=self._state.load_state().active_profile_id,
+            settings=read_appearance_settings(self._adapter),
+            enabled_managed_extensions=enabled_managed_extensions(
+                self._adapter
+            ),
+            gtk4_entries=self._gtk4.managed_entries(),
+        )
+        self._state.save_snapshot(snapshot)
+        txn.snapshot = snapshot
+        restore = functools.partial(
+            self._state.restore_snapshot_raw, previous_raw
+        )
+        return _Undo("save-snapshot", restore, only_if_clean=True)
+
+    def _do_disable_extension(
+        self, action: PlannedAction, _txn: _Transaction
+    ) -> _Undo:
+        """Disable one managed extension."""
+        self._adapter.disable_extension(action.target)
+        enable = functools.partial(
+            self._adapter.enable_extension, action.target
+        )
+        return _Undo(f"disable {action.target}", enable)
+
+    def _do_enable_extension(
+        self, action: PlannedAction, _txn: _Transaction
+    ) -> _Undo:
+        """Enable one installed target extension."""
+        self._adapter.enable_extension(action.target)
+        disable = functools.partial(
+            self._adapter.disable_extension, action.target
+        )
+        return _Undo(f"enable {action.target}", disable)
+
+    def _do_stage_gtk4(
+        self, _action: PlannedAction, txn: _Transaction
+    ) -> _Undo:
+        """Move managed GTK4 entries into the transaction staging area."""
+        previous = self._gtk4.managed_entries()
+        staged, warnings = self._gtk4.stage_managed(txn.staging_dir)
+        txn.staged = staged
+        txn.warnings.extend(warnings)
+        restore = functools.partial(
+            self._gtk4.restore_staged, txn.staging_dir, staged, previous
+        )
+        return _Undo("stage-gtk4", restore)
+
+    def _do_install_gtk4(
+        self, _action: PlannedAction, txn: _Transaction
+    ) -> _Undo:
+        """Deploy profile assets or recreate snapshot entries."""
+        step = txn.target.gtk4
+        if isinstance(step, Gtk4Install):
+            created = self._gtk4.install(step.assets, step.source_root)
+        elif isinstance(step, Gtk4Restore):
+            created = self._gtk4.restore_entries(
+                step.preserved_dir, step.entries
+            )
+        else:
+            created = ()
+        remove = functools.partial(self._gtk4.remove_installed, created)
+        return _Undo("install-gtk4", remove)
+
+    def _do_write_setting(
+        self, action: PlannedAction, txn: _Transaction
+    ) -> _Undo:
+        """Write one whitelisted key."""
+        key = APPEARANCE_KEYS_BY_ID[action.target]
+        if action.after is None:
+            raise ValueError(f"写入 {action.target} 缺少目标值")
+        self._adapter.write_setting(key, action.after)
+        return self._setting_undo(key, action, txn)
+
+    def _do_reset_setting(
+        self, action: PlannedAction, txn: _Transaction
+    ) -> _Undo:
+        """Reset one whitelisted key to its default."""
+        key = APPEARANCE_KEYS_BY_ID[action.target]
+        self._adapter.reset_setting(key)
+        return self._setting_undo(key, action, txn)
+
+    def _setting_undo(
+        self, key: SettingKey, action: PlannedAction, txn: _Transaction
+    ) -> _Undo:
+        """Build the undo that restores the snapshot value of ``key``."""
+        previous = action.before
+        if txn.snapshot is not None:
+            previous = txn.snapshot.settings.get(key.key_id, previous)
+        restore = functools.partial(self._restore_setting, key, previous)
+        return _Undo(f"setting {key.key_id}", restore)
+
+    def _restore_setting(
+        self, key: SettingKey, value: SettingValue | None
+    ) -> None:
+        """Write ``value`` back, or reset the key if it was unset."""
+        if value is None:
+            self._adapter.reset_setting(key)
+        else:
+            self._adapter.write_setting(key, value)
+
+    def _do_commit(
+        self, _action: PlannedAction, txn: _Transaction
+    ) -> _Undo | None:
+        """Record the new active profile."""
+        self._state.save_state(
+            AppState(
+                active_profile_id=txn.target.new_active_id,
+                last_switch_at=utc_timestamp(),
+            )
+        )
+        return None
+
+
+def _warning(code: str, subject: str) -> ValidationIssue:
+    """Build a planning warning with a readable message."""
+    messages = {
+        "unmanaged-extension": "扩展不在托管池中，已跳过",
+        "extension-missing": "扩展未安装，已跳过启用",
+        "unsupported-key": "当前 GNOME 版本不支持该键，已跳过",
+    }
+    return ValidationIssue.warning(code, f"{messages[code]}：{subject}")
