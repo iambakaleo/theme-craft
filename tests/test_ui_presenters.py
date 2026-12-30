@@ -18,9 +18,12 @@ from theme_craft.errors import (
     AdapterError,
     BaselineExistsError,
     BaselineMissingError,
+    CatalogError,
+    ChecksumMismatchError,
     CommandFailedError,
     CommandNotFoundError,
     CommandTimeoutError,
+    DownloadError,
     Gtk4ConflictError,
     InvalidProfileIdError,
     ManifestError,
@@ -31,6 +34,8 @@ from theme_craft.errors import (
     ProfileNotFoundError,
     RollbackFailedError,
     SafetyViolationError,
+    StoreError,
+    StoreItemNotFoundError,
     SwitchFailedError,
     SwitchInProgressError,
     ThemeCraftError,
@@ -40,6 +45,7 @@ from theme_craft.errors import (
 from theme_craft.models import (
     ALL_COMPONENTS,
     ImportInspectionReport,
+    StoreSource,
     ThemeComponent,
     ValidationIssue,
 )
@@ -49,17 +55,20 @@ from theme_craft.ui.presenters import (
     build_import_security_view,
     build_my_profiles_view,
     build_profile_rows,
+    build_store_settings_view,
     build_store_view,
     build_switch_options,
     default_export_filename,
     ensure_profile_deletable,
     format_byte_size,
+    format_download_progress,
     format_error_feedback,
     list_component_choices,
     prepare_delete_profile,
     summarize_selected_components,
     validate_import_target_form,
     validate_save_profile_form,
+    validate_store_settings_form,
 )
 
 
@@ -284,6 +293,12 @@ def test_delete_protection_forbids_locked_and_warns_for_active(
         (ManifestError("bad json"), "清单"),
         (UnsafePackageError("zip slip"), "安全"),
         (PackageError("corrupt zip"), "归档包"),
+        (ChecksumMismatchError("bad sha256"), "SHA-256"),
+        (DownloadError("timeout"), "下载"),
+        (CatalogError("bad index"), "目录"),
+        (StoreItemNotFoundError("missing"), "未找到"),
+        (StoreUnavailableError("offline"), "不可用"),
+        (StoreError("store failure"), "主题商店"),
         (ValidationError("请至少勾选一项组件"), "至少勾选一项"),
         (SafetyViolationError("越界"), "安全"),
         (CommandTimeoutError("超时"), "超时"),
@@ -325,6 +340,9 @@ def test_headless_import_succeeds_without_gi(
     presenters_mod = importlib.import_module("theme_craft.ui.presenters")
     ui_pkg = importlib.import_module("theme_craft.ui")
     cli_mod = importlib.import_module("theme_craft.cli.main")
+    store_mod = importlib.import_module("theme_craft.core.store")
+    settings_mod = importlib.import_module("theme_craft.core.settings_store")
+    catalog_mod = importlib.import_module("theme_craft.core.builtin_catalog")
 
     ctrl = countdown_mod.RollbackCountdownController(total_seconds=3)
     assert ctrl.start("demo").remaining_seconds == 3
@@ -332,6 +350,9 @@ def test_headless_import_succeeds_without_gi(
     assert len(presenters_mod.list_component_choices()) == 7
     assert hasattr(ui_pkg, "run_gui")
     assert cli_mod.build_parser() is not None
+    assert hasattr(store_mod, "HttpStoreProvider")
+    assert hasattr(settings_mod, "SettingsStore")
+    assert len(catalog_mod.CURATED_SPECS) == 3
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning:gi.*")
@@ -348,6 +369,7 @@ def test_ui_window_and_pages_import_without_display_connection() -> None:
         "theme_craft.ui.context",
         "theme_craft.ui.dialogs",
         "theme_craft.ui.pages.my_profiles",
+        "theme_craft.ui.pages.theme_store",
         "theme_craft.ui.pages.import_security",
         "theme_craft.ui.window",
     ):
@@ -436,3 +458,75 @@ def test_import_preflight_presenter_and_target_validation(
     assert "穿越" in unsafe_vm.blocking_reasons[0]
     with pytest.raises(UnsafePackageError):
         validate_import_target_form(unsafe_report, "safe-id")
+
+
+def test_store_cards_progress_and_settings_presenters(
+    service: ThemeCraftService,
+) -> None:
+    # U-06: Store card view models, progress percentages and proxy settings UI.
+    initial_view = build_store_view(service)
+    assert initial_view.available is True
+    assert initial_view.has_error is False
+    assert [c.item_id for c in initial_view.cards] == [
+        "macos-glass",
+        "win11-fluent",
+        "geek-dark",
+    ]
+    assert all(c.is_installed is False for c in initial_view.cards)
+    assert "内置精选目录" in initial_view.status_summary
+
+    # Install and apply macos-glass, then verify 已安装 & 当前 badges.
+    service.install_store_theme("macos-glass")
+    service.apply_profile("macos-glass")
+    refreshed = build_store_view(service, tag="light")
+    assert [c.item_id for c in refreshed.cards] == [
+        "macos-glass",
+        "win11-fluent",
+    ]
+    assert refreshed.cards[0].is_installed is True
+    assert refreshed.cards[0].is_active is True
+    assert refreshed.cards[0].badges == ("当前", "已安装")
+    assert refreshed.cards[1].is_installed is False
+
+    empty_search = build_store_view(service, query="no-such-theme-xyz")
+    assert empty_search.cards == ()
+    assert "未找到" in empty_search.placeholder.title
+
+    # Download progress formatting (bounded & indeterminate).
+    half = format_download_progress("macOS 玻璃风", 512, 1024)
+    assert half.indeterminate is False
+    assert half.fraction == pytest.approx(0.5)
+    assert "50%" in half.label
+
+    unknown = format_download_progress("macOS 玻璃风", 512, 0)
+    assert unknown.indeterminate is True
+    assert unknown.fraction == 0.0
+
+    # Store settings form validation & credential redaction.
+    req = validate_store_settings_form(
+        StoreSource.REMOTE,
+        " https://example.com/index.json ",
+        " http://127.0.0.1:7890 ",
+    )
+    assert req.store_source is StoreSource.REMOTE
+    assert req.catalog_url == "https://example.com/index.json"
+    assert req.proxy_url == "http://127.0.0.1:7890"
+
+    service.update_settings(
+        store_source=req.store_source,
+        catalog_url=req.catalog_url,
+        proxy_url="http://user:SecretUI88@127.0.0.1:7890",
+    )
+    settings_vm = build_store_settings_view(service)
+    assert settings_vm.is_remote is True
+    assert settings_vm.source_index == 1
+    assert settings_vm.redacted_proxy_url == "http://***@127.0.0.1:7890"
+    assert "SecretUI88" not in settings_vm.status_summary
+
+    with pytest.raises(ValidationError):
+        validate_store_settings_form("remote", "http://bad.example.com", "")
+    with pytest.raises(ValidationError) as exc_info:
+        validate_store_settings_form(
+            "builtin", "", "socks5://u:HiddenPass@127.0.0.1:1080"
+        )
+    assert "HiddenPass" not in str(exc_info.value)

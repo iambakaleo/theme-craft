@@ -17,6 +17,10 @@ from theme_craft.cli.output import (
     format_profile_list,
     format_saved_profile,
     format_status,
+    format_store_config,
+    format_store_dry_run,
+    format_store_install,
+    format_store_list,
     format_switch_report,
 )
 from theme_craft.core.service import ThemeCraftService
@@ -216,6 +220,66 @@ def handle_import(
         overwrite=bool(args.overwrite),
     )
     return format_import_report(imported)
+
+
+def handle_store(
+    args: argparse.Namespace, service: ThemeCraftService
+) -> CommandOutput:
+    """Execute ``theme-craft store list|install|config``.
+
+    Args:
+        args: Parsed CLI arguments carrying ``store_action`` and options.
+        service: Active facade instance.
+
+    Returns:
+        Rendered store command output.
+    """
+    action = str(args.store_action)
+    if action == "list":
+        settings = service.get_settings()
+        items = service.list_store_themes(args.query, tag=args.tag)
+        installed_ids = {p.profile_id for p in service.list_profiles()}
+        return format_store_list(
+            items,
+            settings=settings,
+            installed_ids=installed_ids,
+            query=args.query,
+            tag=args.tag,
+        )
+    if action == "install":
+        if args.dry_run:
+            prepared = service.prepare_store_install(
+                args.theme_id, target_id=args.target_id
+            )
+            try:
+                return format_store_dry_run(prepared)
+            finally:
+                service.cleanup_prepared_install(prepared)
+        imported = service.install_store_theme(
+            args.theme_id,
+            target_id=args.target_id,
+            overwrite=bool(args.overwrite),
+        )
+        return format_store_install(args.theme_id, imported)
+
+    has_mutation = any(
+        (
+            args.source is not None,
+            args.catalog_url is not None,
+            args.proxy_url is not None,
+            bool(args.clear_proxy),
+        )
+    )
+    if has_mutation:
+        settings = service.update_settings(
+            store_source=args.source,
+            catalog_url=args.catalog_url,
+            proxy_url=args.proxy_url,
+            clear_proxy=bool(args.clear_proxy),
+        )
+    else:
+        settings = service.get_settings()
+    return format_store_config(settings, updated=has_mutation)
 
 
 def handle_gui(service_factory: ServiceFactory) -> int:

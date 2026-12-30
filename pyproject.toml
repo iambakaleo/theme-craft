@@ -40,6 +40,9 @@ Issues = "https://github.com/iambakaleo/theme-craft/issues"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"theme_craft" = ["data/catalog/*.json", "data/catalog/*.utheme.zip"]
+
 # --------------------------------------------------------------------------
 # Ruff: strict PEP 8, import sorting, complexity control, docstrings.
 # --------------------------------------------------------------------------

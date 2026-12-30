@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from urllib.parse import urlsplit, urlunsplit
 
 from theme_craft.core.constants import (
     LOCKED_PROFILE_IDS,
@@ -21,14 +22,18 @@ from theme_craft.core.store_api import (
     NullStoreProvider,
     StoreItem,
     ThemeStoreProvider,
+    redact_proxy_url,
 )
 from theme_craft.errors import (
     AdapterError,
     BaselineExistsError,
     BaselineMissingError,
+    CatalogError,
+    ChecksumMismatchError,
     CommandFailedError,
     CommandNotFoundError,
     CommandTimeoutError,
+    DownloadError,
     Gtk4ConflictError,
     InvalidProfileIdError,
     ManifestError,
@@ -39,6 +44,9 @@ from theme_craft.errors import (
     ProfileNotFoundError,
     RollbackFailedError,
     SafetyViolationError,
+    StoreError,
+    StoreItemNotFoundError,
+    StoreUnavailableError,
     SwitchFailedError,
     SwitchInProgressError,
     ThemeCraftError,
@@ -47,8 +55,10 @@ from theme_craft.errors import (
 )
 from theme_craft.models import (
     ALL_COMPONENTS,
+    AppSettings,
     ImportInspectionReport,
     ProfileSummary,
+    StoreSource,
     SwitchOptions,
     ThemeComponent,
 )
@@ -119,18 +129,117 @@ class MyProfilesViewModel:
 
 
 @dataclass(frozen=True, slots=True)
+class StoreCardViewModel:
+    """Presentation data for one curated or remote theme card in Tab 2.
+
+    Attributes:
+        item_id: Unique theme identifier.
+        title: Display name.
+        version: Package version string.
+        author: Author name.
+        description: Summary paragraph.
+        size_label: Human-readable archive size (for example ``1.0 KiB``).
+        metadata_line: Compact line combining version, author and size.
+        tags: Style filter tags.
+        is_installed: Whether a profile with ``item_id`` exists locally.
+        is_active: Whether ``item_id`` is the currently active desktop theme.
+        badges: Status badges such as ``("当前", "已安装")``.
+        action_label: Button label (``下载并安装``).
+    """
+
+    item_id: str
+    title: str
+    version: str
+    author: str
+    description: str
+    size_label: str
+    metadata_line: str
+    tags: tuple[str, ...]
+    is_installed: bool
+    is_active: bool
+    badges: tuple[str, ...]
+    action_label: str = "下载并安装"
+
+
+@dataclass(frozen=True, slots=True)
+class StoreDownloadProgressViewModel:
+    """Progress bar view state during store package streaming download.
+
+    Attributes:
+        fraction: Progress ratio in ``[0.0, 1.0]``.
+        indeterminate: ``True`` when total byte size is unknown.
+        label: Localized human-readable progress text.
+    """
+
+    fraction: float
+    indeterminate: bool
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class StoreSettingsViewModel:
+    """View state for the store source and HTTP proxy configuration form.
+
+    Attributes:
+        store_source: Active :class:`StoreSource` enum member.
+        source_index: ComboRow index (0 for ``builtin``, 1 for ``remote``).
+        is_remote: Whether ``store_source`` is ``REMOTE``.
+        catalog_url: Persisted remote ``https://`` catalog URL.
+        proxy_url: Persisted proxy URL (raw for editing if non-credentialed,
+            or current value).
+        redacted_proxy_url: Credential-masked proxy URL for status labels.
+        status_summary: Single-line summary of active source and proxy.
+    """
+
+    store_source: StoreSource
+    source_index: int
+    is_remote: bool
+    catalog_url: str
+    proxy_url: str
+    redacted_proxy_url: str
+    status_summary: str
+
+
+@dataclass(frozen=True, slots=True)
+class StoreSettingsRequest:
+    """Validated form payload for updating store source and HTTP proxy.
+
+    Attributes:
+        store_source: Validated :class:`StoreSource`.
+        catalog_url: Normalized ``https://`` URL (or ``""`` for builtin).
+        proxy_url: Normalized ``http://`` or ``https://`` proxy URL.
+    """
+
+    store_source: StoreSource
+    catalog_url: str
+    proxy_url: str
+
+
+@dataclass(frozen=True, slots=True)
 class StorePageViewModel:
     """Complete view state of the 'Theme Store' tab.
 
     Attributes:
         available: Whether the injected provider is online/ready.
-        items: Store items matching the initial query.
-        placeholder: Status page copy when the store is unavailable/empty.
+        items: Store items matching the current query and tag filter.
+        placeholder: Status page copy when unavailable, empty or failed.
+        cards: Presentation cards built from ``items``.
+        available_tags: Deduplicated style tags across the catalog.
+        selected_tag: Active tag filter (``""`` means all tags).
+        query: Active search query text.
+        status_summary: Current store source and redacted proxy status hint.
+        has_error: Whether fetching the catalog failed with a store error.
     """
 
     available: bool
     items: tuple[StoreItem, ...]
     placeholder: EmptyStateViewModel
+    cards: tuple[StoreCardViewModel, ...] = ()
+    available_tags: tuple[str, ...] = ()
+    selected_tag: str = ""
+    query: str = ""
+    status_summary: str = ""
+    has_error: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -620,6 +729,45 @@ _ERROR_TEMPLATES: tuple[tuple[type[ThemeCraftError], str, str, str], ...] = (
         "主题包无效或校验未通过",
     ),
     (
+        ChecksumMismatchError,
+        "主题包 SHA-256 校验未通过",
+        "下载的主题包哈希值与商店目录声明不一致，可能已损坏或被篡改，"
+        "临时下载文件已被立即清除。",
+        "SHA-256 校验失败：已拒绝并清理临时文件",
+    ),
+    (
+        DownloadError,
+        "主题包下载失败",
+        "无法完成主题包安全下载或文件超出体积上限，"
+        "请检查网络连接与 HTTP 代理配置。",
+        "主题包下载失败，请检查网络或代理设置",
+    ),
+    (
+        CatalogError,
+        "无法加载主题商店目录",
+        "拉取或校验商店目录 index.json 失败，请检查远程 HTTPS 目录地址"
+        "或切回内置精选目录。",
+        "加载主题商店目录失败",
+    ),
+    (
+        StoreItemNotFoundError,
+        "未找到指定的商店主题",
+        "当前商店目录中不存在该主题方案，请刷新商店列表后重试。",
+        "未在商店目录中找到该主题",
+    ),
+    (
+        StoreUnavailableError,
+        "主题商店当前不可用",
+        "当前商店服务未启用，可在「导入与安全」页切换为内置精选目录。",
+        "主题商店当前不可用",
+    ),
+    (
+        StoreError,
+        "主题商店访问异常",
+        "访问主题商店目录或校验下载文件时发生错误。",
+        "主题商店操作未成功",
+    ),
+    (
         ValidationError,
         "输入内容校验未通过",
         "请根据提示检查所填写或勾选的参数后重试。",
@@ -787,32 +935,377 @@ def build_my_profiles_view(
     )
 
 
-def build_store_view(
-    provider: ThemeStoreProvider | None = None,
-) -> StorePageViewModel:
-    """Build the view model for the 'Theme Store' placeholder page.
+def format_store_status_summary(settings: AppSettings) -> str:
+    """Format a credential-safe status line for the active store & proxy.
 
     Args:
-        provider: Injected store provider; defaults to
-            :class:`NullStoreProvider`.
+        settings: Active :class:`AppSettings`.
 
     Returns:
-        Store page view model.
+        Human-readable localized summary string.
     """
-    store = provider if provider is not None else NullStoreProvider()
-    items = tuple(store.search(""))
-    placeholder = EmptyStateViewModel(
-        icon_name="system-software-install-symbolic",
-        title="主题商店即将推出",
-        description=(
-            "在线主题浏览、SHA-256 校验与安全解包将在第二期提供；"
-            "当前离线模式不发起任何网络请求。"
-        ),
+    if settings.store_source is StoreSource.REMOTE:
+        safe_catalog = redact_proxy_url(settings.catalog_url) or "未配置"
+        source_text = f"远程 HTTPS 仓库（{safe_catalog}）"
+    else:
+        source_text = "内置精选目录（离线可用）"
+    safe_proxy = redact_proxy_url(settings.proxy_url)
+    proxy_text = (
+        f"HTTP 代理：{safe_proxy}" if safe_proxy else "网络代理：系统默认"
+    )
+    return f"当前来源：{source_text} · {proxy_text}"
+
+
+def extract_store_tags(items: Sequence[StoreItem]) -> tuple[str, ...]:
+    """Collect unique style tags across ``items`` preserving catalog order.
+
+    Args:
+        items: Catalog items.
+
+    Returns:
+        Deduplicated tuple of tag strings.
+    """
+    tags: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for tag in item.tags:
+            key = tag.lower()
+            if key not in seen:
+                seen.add(key)
+                tags.append(tag)
+    return tuple(tags)
+
+
+def filter_store_catalog(
+    items: Sequence[StoreItem],
+    *,
+    query: str = "",
+    tag: str | None = None,
+) -> tuple[StoreItem, ...]:
+    """Filter store items by keyword query and optional style tag (pure).
+
+    Args:
+        items: Candidate catalog entries.
+        query: Search text matched against id, name, description, author, tags.
+        tag: Optional exact style tag filter (case-insensitive).
+
+    Returns:
+        Filtered tuple of :class:`StoreItem` records.
+    """
+    clean_tag = (tag or "").strip().lower()
+    tokens = [part for part in query.strip().lower().split() if part]
+    matched: list[StoreItem] = []
+    for item in items:
+        if clean_tag and not any(t.lower() == clean_tag for t in item.tags):
+            continue
+        if tokens:
+            haystack = " ".join(
+                (
+                    item.item_id,
+                    item.name,
+                    item.description,
+                    item.author,
+                    *item.tags,
+                )
+            ).lower()
+            if not all(token in haystack for token in tokens):
+                continue
+        matched.append(item)
+    return tuple(matched)
+
+
+def _to_store_card(
+    item: StoreItem,
+    *,
+    installed_ids: set[str],
+    active_id: str | None,
+) -> StoreCardViewModel:
+    """Convert one :class:`StoreItem` into a :class:`StoreCardViewModel`."""
+    is_installed = item.item_id in installed_ids
+    is_active = item.item_id == active_id
+    badges: list[str] = []
+    if is_active:
+        badges.append("当前")
+    if is_installed:
+        badges.append("已安装")
+    size_label = (
+        format_byte_size(item.size_bytes)
+        if item.size_bytes > 0
+        else "未知大小"
+    )
+    author = item.author or "社区贡献者"
+    version = item.version or "1.0.0"
+    meta = f"v{version} · 作者：{author} · 大小：{size_label}"
+    return StoreCardViewModel(
+        item_id=item.item_id,
+        title=item.name,
+        version=version,
+        author=author,
+        description=item.description or "纯声明式精选桌面主题方案",
+        size_label=size_label,
+        metadata_line=meta,
+        tags=item.tags,
+        is_installed=is_installed,
+        is_active=is_active,
+        badges=tuple(badges),
+    )
+
+
+def _resolve_store_target(
+    target: ThemeCraftService | ThemeStoreProvider | None,
+    installed_profiles: Sequence[ProfileSummary] | None,
+) -> tuple[ThemeStoreProvider, str, Sequence[ProfileSummary]]:
+    """Extract provider, status summary and installed profiles from target."""
+    if isinstance(target, ThemeCraftService):
+        settings = target.get_settings()
+        profiles = (
+            target.list_profiles()
+            if installed_profiles is None
+            else installed_profiles
+        )
+        return (
+            target.store_provider,
+            format_store_status_summary(settings),
+            profiles,
+        )
+    provider = target if target is not None else NullStoreProvider()
+    summary = format_store_status_summary(AppSettings())
+    return provider, summary, installed_profiles or ()
+
+
+def build_store_view(
+    provider: ThemeCraftService | ThemeStoreProvider | None = None,
+    *,
+    query: str = "",
+    tag: str | None = None,
+    installed_profiles: Sequence[ProfileSummary] | None = None,
+) -> StorePageViewModel:
+    """Build the view model for the 'Theme Store' tab.
+
+    Args:
+        provider: :class:`ThemeCraftService` or injected
+            :class:`ThemeStoreProvider` (defaults to ``NullStoreProvider``).
+        query: Optional keyword search query.
+        tag: Optional style tag filter.
+        installed_profiles: Optional installed profile summaries override.
+
+    Returns:
+        Complete :class:`StorePageViewModel`.
+    """
+    store, status_summary, profiles = _resolve_store_target(
+        provider, installed_profiles
+    )
+    clean_query = query.strip()
+    clean_tag = (tag or "").strip()
+    if not store.available:
+        placeholder = EmptyStateViewModel(
+            icon_name="system-software-install-symbolic",
+            title="主题商店即将推出",
+            description=(
+                "在线主题浏览、SHA-256 校验与安全解包将在第二期提供；"
+                "当前离线模式不发起任何网络请求。"
+            ),
+        )
+        return StorePageViewModel(
+            available=False,
+            items=(),
+            placeholder=placeholder,
+            query=clean_query,
+            selected_tag=clean_tag,
+            status_summary=status_summary,
+        )
+
+    try:
+        all_items = tuple(store.search(""))
+    except StoreError as error:
+        feedback = format_error_feedback(error)
+        return StorePageViewModel(
+            available=True,
+            items=(),
+            placeholder=EmptyStateViewModel(
+                icon_name="network-error-symbolic",
+                title=feedback.title,
+                description=feedback.detail,
+            ),
+            query=clean_query,
+            selected_tag=clean_tag,
+            status_summary=status_summary,
+            has_error=True,
+        )
+
+    tags = extract_store_tags(all_items)
+    filtered = filter_store_catalog(
+        all_items, query=clean_query, tag=clean_tag or None
+    )
+    installed_ids = {row.profile_id for row in profiles}
+    active_id = next((r.profile_id for r in profiles if r.is_active), None)
+    cards = tuple(
+        _to_store_card(item, installed_ids=installed_ids, active_id=active_id)
+        for item in filtered
+    )
+    empty = EmptyStateViewModel(
+        icon_name="edit-find-symbolic",
+        title="未找到匹配的精选主题方案",
+        description="请尝试调整搜索关键词，或将标签筛选切换回「全部风格」。",
     )
     return StorePageViewModel(
-        available=store.available,
-        items=items,
-        placeholder=placeholder,
+        available=True,
+        items=filtered,
+        placeholder=empty,
+        cards=cards,
+        available_tags=tags,
+        selected_tag=clean_tag,
+        query=clean_query,
+        status_summary=status_summary,
+        has_error=False,
+    )
+
+
+def format_download_progress(
+    theme_name: str,
+    downloaded_bytes: int,
+    total_bytes: int,
+) -> StoreDownloadProgressViewModel:
+    """Build progress bar display state for a running store download.
+
+    Args:
+        theme_name: Display title of the theme being downloaded.
+        downloaded_bytes: Bytes transferred so far.
+        total_bytes: Expected total bytes (``0`` if unknown).
+
+    Returns:
+        :class:`StoreDownloadProgressViewModel`.
+    """
+    done = max(0, downloaded_bytes)
+    if total_bytes > 0:
+        fraction = min(1.0, done / total_bytes)
+        percent = round(fraction * 100)
+        label = (
+            f"正在下载「{theme_name}」并校验 SHA-256："
+            f"{format_byte_size(done)} / {format_byte_size(total_bytes)} "
+            f"({percent}%)"
+        )
+        return StoreDownloadProgressViewModel(
+            fraction=fraction,
+            indeterminate=False,
+            label=label,
+        )
+    return StoreDownloadProgressViewModel(
+        fraction=0.0,
+        indeterminate=True,
+        label=f"正在下载「{theme_name}」：{format_byte_size(done)}",
+    )
+
+
+def build_store_settings_view(
+    service: ThemeCraftService | None = None,
+) -> StoreSettingsViewModel:
+    """Build the form view state for store source and HTTP proxy settings.
+
+    Args:
+        service: Optional facade providing persisted :class:`AppSettings`.
+
+    Returns:
+        :class:`StoreSettingsViewModel`.
+    """
+    settings = service.get_settings() if service is not None else AppSettings()
+    is_remote = settings.store_source is StoreSource.REMOTE
+    redacted = redact_proxy_url(settings.proxy_url)
+    return StoreSettingsViewModel(
+        store_source=settings.store_source,
+        source_index=1 if is_remote else 0,
+        is_remote=is_remote,
+        catalog_url=settings.catalog_url,
+        proxy_url=settings.proxy_url,
+        redacted_proxy_url=redacted,
+        status_summary=format_store_status_summary(settings),
+    )
+
+
+def _validate_ui_url(
+    raw_url: str,
+    *,
+    field_label: str,
+    allowed_schemes: frozenset[str],
+    allow_empty: bool,
+) -> str:
+    """Validate an HTTPS catalog URL or HTTP/HTTPS proxy URL for UI forms."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValidationError(f"{field_label}不能为空。")
+    safe_display = redact_proxy_url(cleaned)
+    if len(cleaned) > _MAX_FORM_TEXT_LENGTH or any(
+        ord(ch) <= _MIN_PRINTABLE_CODEPOINT for ch in cleaned
+    ):
+        raise ValidationError(
+            f"{field_label}包含非法空白或控制字符：{safe_display}"
+        )
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in allowed_schemes:
+        allowed = " 或 ".join(f"{s}://" for s in sorted(allowed_schemes))
+        raise ValidationError(
+            f"{field_label}仅允许使用 {allowed} 协议：{safe_display}"
+        )
+    if not parsed.hostname:
+        raise ValidationError(f"{field_label}缺少有效主机名：{safe_display}")
+    try:
+        _ = parsed.port
+    except ValueError as error:
+        raise ValidationError(
+            f"{field_label}端口号无效：{safe_display}"
+        ) from error
+    return urlunsplit(
+        (scheme, parsed.netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+
+
+def validate_store_settings_form(
+    raw_source: StoreSource | str,
+    raw_catalog_url: str,
+    raw_proxy_url: str,
+) -> StoreSettingsRequest:
+    """Validate user inputs from the store source & HTTP proxy form.
+
+    Args:
+        raw_source: Selected source mode (``builtin`` or ``remote``).
+        raw_catalog_url: Custom remote ``index.json`` HTTPS URL input.
+        raw_proxy_url: Optional ``http://`` or ``https://`` proxy URL input.
+
+    Returns:
+        Validated :class:`StoreSettingsRequest`.
+
+    Raises:
+        ValidationError: If any input violates protocol or hostname rules.
+    """
+    if isinstance(raw_source, StoreSource):
+        source = raw_source
+    else:
+        try:
+            source = StoreSource(raw_source.strip().lower())
+        except ValueError as error:
+            raise ValidationError(
+                f"不支持的商店目录来源：{raw_source!r}"
+            ) from error
+
+    catalog_url = _validate_ui_url(
+        raw_catalog_url,
+        field_label="远程目录 URL",
+        allowed_schemes=frozenset({"https"}),
+        allow_empty=(source is StoreSource.BUILTIN),
+    )
+    proxy_url = _validate_ui_url(
+        raw_proxy_url,
+        field_label="HTTP 代理地址",
+        allowed_schemes=frozenset({"http", "https"}),
+        allow_empty=True,
+    )
+    return StoreSettingsRequest(
+        store_source=source,
+        catalog_url=catalog_url,
+        proxy_url=proxy_url,
     )
 
 

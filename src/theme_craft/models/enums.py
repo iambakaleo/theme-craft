@@ -130,3 +130,10 @@ class OutputFormat(str, Enum):
 
     TEXT = "text"
     JSON = "json"
+
+
+class StoreSource(str, Enum):
+    """Catalog source mode for the theme store."""
+
+    BUILTIN = "builtin"
+    REMOTE = "remote"

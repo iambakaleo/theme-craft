@@ -366,14 +366,16 @@ class ThemeSwitcher:
     def _plan_extensions(
         self, target: SwitchTarget, warnings: list[ValidationIssue]
     ) -> tuple[list[PlannedAction], list[PlannedAction]]:
-        """Plan disabling the managed pool and enabling target extensions."""
+        """Plan disabling unneeded and enabling newly needed extensions."""
         if target.extensions is None:
             return [], []
+        currently_enabled = enabled_managed_extensions(self._adapter)
+        to_disable = sorted(currently_enabled - frozenset(target.extensions))
         disables = [
             PlannedAction(
                 ActionKind.DISABLE_EXTENSION, uuid, description="禁用托管扩展"
             )
-            for uuid in sorted(enabled_managed_extensions(self._adapter))
+            for uuid in to_disable
         ]
         installed = self._adapter.list_installed_extensions()
         enables: list[PlannedAction] = []
@@ -382,7 +384,7 @@ class ThemeSwitcher:
                 warnings.append(_warning("unmanaged-extension", uuid))
             elif uuid not in installed:
                 warnings.append(_warning("extension-missing", uuid))
-            else:
+            elif uuid not in currently_enabled:
                 enables.append(
                     PlannedAction(
                         ActionKind.ENABLE_EXTENSION,

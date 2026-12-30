@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 
+from theme_craft.core.store_api import redact_proxy_url
 from theme_craft.errors import (
+    ChecksumMismatchError,
     ProfileLockedError,
     RollbackFailedError,
     SafetyViolationError,
@@ -15,6 +18,7 @@ from theme_craft.errors import (
     ValidationError,
 )
 from theme_craft.models import (
+    AppSettings,
     DeleteReport,
     ExportReport,
     ImportInspectionReport,
@@ -22,8 +26,10 @@ from theme_craft.models import (
     NativeBaseline,
     OutputFormat,
     PlannedAction,
+    PreparedStoreInstall,
     ProfileSummary,
     StatusReport,
+    StoreItem,
     SwitchReport,
     ThemeProfile,
     ValidationIssue,
@@ -68,7 +74,13 @@ def exit_code_for_error(error: ThemeCraftError) -> int:
     if isinstance(error, SwitchFailedError):
         return EXIT_SWITCH_ROLLED_BACK
     if isinstance(
-        error, (ValidationError, SafetyViolationError, ProfileLockedError)
+        error,
+        (
+            ValidationError,
+            SafetyViolationError,
+            ProfileLockedError,
+            ChecksumMismatchError,
+        ),
     ):
         return EXIT_VALIDATION_ERROR
     return EXIT_GENERAL_ERROR
@@ -505,3 +517,187 @@ def format_import_report(report: ImportReport) -> CommandOutput:
             f"  ! 提示：本机未安装托管扩展 {joined}（应用时自动跳过）"
         )
     return CommandOutput(command="import", data=data, text="\n".join(lines))
+
+
+def format_store_list(
+    items: Sequence[StoreItem],
+    *,
+    settings: AppSettings,
+    installed_ids: set[str],
+    query: str = "",
+    tag: str | None = None,
+) -> CommandOutput:
+    """Build output for ``theme-craft store list``.
+
+    Args:
+        items: Matching store catalog entries.
+        settings: Active store settings.
+        installed_ids: Profile IDs currently installed locally.
+        query: Active search query string.
+        tag: Active style tag filter.
+
+    Returns:
+        Rendered command output.
+    """
+    data: dict[str, object] = {
+        "source": settings.store_source.value,
+        "query": query,
+        "tag": tag,
+        "themes": [
+            {
+                "id": item.item_id,
+                "name": item.name,
+                "author": item.author,
+                "version": item.version,
+                "description": item.description,
+                "tags": list(item.tags),
+                "size_bytes": item.size_bytes,
+                "sha256": item.sha256,
+                "download_url": item.download_url,
+                "installed": item.item_id in installed_ids,
+            }
+            for item in items
+        ],
+    }
+    if not items:
+        return CommandOutput(
+            command="store list",
+            data=data,
+            text="未找到匹配的主题商店方案。",
+        )
+    lines = [f"主题商店精选目录（来源：{settings.store_source.value}）："]
+    for item in items:
+        badge = " [已安装]" if item.item_id in installed_ids else ""
+        tags_str = ", ".join(item.tags)
+        lines.append(f"- {item.item_id}  {item.name} (v{item.version}){badge}")
+        lines.append(
+            f"    标签：[{tags_str}] · 作者：{item.author} · "
+            f"大小：{item.size_bytes} 字节"
+        )
+        lines.append(f"    简介：{item.description}")
+    return CommandOutput(
+        command="store list", data=data, text="\n".join(lines)
+    )
+
+
+def format_store_dry_run(prepared: PreparedStoreInstall) -> CommandOutput:
+    """Build output for ``theme-craft store install --dry-run``.
+
+    Args:
+        prepared: SHA-256-verified and preflight-scanned store package.
+
+    Returns:
+        Rendered command output (exit code 3 if unsafe).
+    """
+    report = prepared.inspection
+    item = prepared.item
+    data: dict[str, object] = {
+        "dry_run": True,
+        "theme_id": item.item_id,
+        "sha256": item.sha256,
+        "sha256_verified": True,
+        "is_safe": report.is_safe,
+        "profile_id": report.profile_id,
+        "manifest_id": report.manifest_id,
+        "name": report.name,
+        "author": report.author,
+        "version": report.version,
+        "file_count": report.file_count,
+        "total_uncompressed_bytes": report.total_uncompressed_bytes,
+        "archive_bytes": report.archive_bytes,
+        "target_exists": report.target_exists,
+        "target_locked": report.target_locked,
+        "installed_extensions": list(report.installed_extensions),
+        "missing_extensions": list(report.missing_extensions),
+        "errors": [_serialize_issue(issue) for issue in report.errors],
+        "warnings": [_serialize_issue(issue) for issue in report.warnings],
+    }
+    status = "通过（SHA-256 与安全预检均通过）" if report.is_safe else "未通过"
+    lines = [
+        f"[商店预演模式] 主题方案：{item.item_id}（{item.name}）",
+        f"  校验状态：{status}",
+        f"  目标方案 ID：{report.profile_id or '（未知）'}",
+        f"  SHA-256：{item.sha256}",
+    ]
+    _append_inspection_notices(lines, report)
+    code = EXIT_OK if report.is_safe else EXIT_VALIDATION_ERROR
+    return CommandOutput(
+        command="store install",
+        data=data,
+        text="\n".join(lines),
+        exit_code=code,
+    )
+
+
+def format_store_install(theme_id: str, report: ImportReport) -> CommandOutput:
+    """Build output for ``theme-craft store install``.
+
+    Args:
+        theme_id: Store catalog item identifier that was downloaded.
+        report: Resulting import report.
+
+    Returns:
+        Rendered command output.
+    """
+    profile = report.profile
+    inspection = report.inspection
+    data: dict[str, object] = {
+        "dry_run": False,
+        "theme_id": theme_id,
+        "id": profile.profile_id,
+        "manifest_id": inspection.manifest_id,
+        "name": profile.name,
+        "author": profile.author,
+        "version": profile.version,
+        "overwritten": report.overwritten,
+        "renamed": report.renamed,
+        "file_count": inspection.file_count,
+        "total_uncompressed_bytes": inspection.total_uncompressed_bytes,
+        "missing_extensions": list(inspection.missing_extensions),
+        "warnings": [_serialize_issue(w) for w in inspection.warnings],
+    }
+    verb = "已覆盖安装" if report.overwritten else "已从主题商店安装"
+    lines = [
+        f"{verb}方案 '{profile.profile_id}'"
+        f"（{profile.name} v{profile.version}）。"
+    ]
+    if inspection.missing_extensions:
+        joined = ", ".join(inspection.missing_extensions)
+        lines.append(
+            f"  ! 提示：本机未安装托管扩展 {joined}（应用时自动跳过）"
+        )
+    return CommandOutput(
+        command="store install", data=data, text="\n".join(lines)
+    )
+
+
+def format_store_config(
+    settings: AppSettings, *, updated: bool
+) -> CommandOutput:
+    """Build output for ``theme-craft store config``.
+
+    Args:
+        settings: Active or newly persisted store settings.
+        updated: Whether settings were modified by this invocation.
+
+    Returns:
+        Rendered command output with proxy credentials redacted.
+    """
+    safe_proxy = redact_proxy_url(settings.proxy_url)
+    data: dict[str, object] = {
+        "updated": updated,
+        "store_source": settings.store_source.value,
+        "catalog_url": settings.catalog_url,
+        "proxy_url": safe_proxy,
+        "proxy_configured": bool(settings.proxy_url),
+    }
+    prefix = "已保存主题商店设置：" if updated else "当前主题商店设置："
+    lines = [
+        prefix,
+        f"  目录来源：{settings.store_source.value}",
+        f"  远程目录 URL：{settings.catalog_url or '（未配置）'}",
+        f"  HTTP 代理：{safe_proxy or '（未设置，使用系统默认）'}",
+    ]
+    return CommandOutput(
+        command="store config", data=data, text="\n".join(lines)
+    )

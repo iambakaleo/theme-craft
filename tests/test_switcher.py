@@ -568,3 +568,121 @@ def test_legacy_snapshot_json_with_extension_list_still_rolls_back(
 
     harness.switcher.rollback_last()
     assert "ubuntu-dock@ubuntu.com" in fake_adapter.enabled_extensions
+
+
+def test_shared_managed_extensions_not_restarted_preventing_dock_flicker(
+    app_paths: AppPaths, fake_adapter: FakeSystemAdapter
+) -> None:
+    # W-20: Shared managed extensions (e.g. ubuntu-dock@ubuntu.com) stay
+    # untouched across switches; only symmetric differences are toggled.
+    shared_dock = "ubuntu-dock@ubuntu.com"
+    old_only = "user-theme@gnome-shell-extensions.gcampax.github.com"
+    new_only = "blur-my-shell@aunetx"
+    fake_adapter.installed_extensions.update({shared_dock, old_only, new_only})
+    fake_adapter.enabled_extensions = {
+        shared_dock,
+        old_only,
+        DAILY_DING_EXT,
+        DAILY_APPINDICATORS_EXT,
+    }
+
+    harness = _Harness(app_paths, fake_adapter)
+    harness.baseline.capture()
+    harness.add_profile(
+        "macos-glass",
+        gtk4_mode=Gtk4Mode.NONE,
+        extensions=(shared_dock, new_only),
+    )
+    fake_adapter.clear_logs()
+
+    plan = harness.switcher.plan("macos-glass", SwitchOptions())
+    disabled_in_plan = [
+        a.target
+        for a in plan.actions
+        if a.kind is ActionKind.DISABLE_EXTENSION
+    ]
+    enabled_in_plan = [
+        a.target for a in plan.actions if a.kind is ActionKind.ENABLE_EXTENSION
+    ]
+    assert disabled_in_plan == [old_only]
+    assert enabled_in_plan == [new_only]
+    assert shared_dock not in disabled_in_plan
+    assert shared_dock not in enabled_in_plan
+
+    report = harness.switcher.apply("macos-glass", SwitchOptions())
+    assert report.plan.actions == plan.actions
+    ext_calls = [
+        (c.method, c.target)
+        for c in fake_adapter.write_calls
+        if c.method in {"disable_extension", "enable_extension"}
+    ]
+    assert ext_calls == [
+        ("disable_extension", old_only),
+        ("enable_extension", new_only),
+    ]
+    assert fake_adapter.enabled_extensions == {
+        shared_dock,
+        new_only,
+        DAILY_DING_EXT,
+        DAILY_APPINDICATORS_EXT,
+    }
+
+    # Switching to another profile with the exact same extensions produces
+    # zero extension disable/enable actions at all.
+    harness.add_profile(
+        "macos-glass-v2",
+        gtk4_mode=Gtk4Mode.NONE,
+        extensions=(shared_dock, new_only),
+    )
+    fake_adapter.clear_logs()
+    second = harness.switcher.apply("macos-glass-v2", SwitchOptions())
+    second_ext_actions = [
+        a
+        for a in second.plan.actions
+        if a.kind
+        in {ActionKind.DISABLE_EXTENSION, ActionKind.ENABLE_EXTENSION}
+    ]
+    assert second_ext_actions == []
+
+
+def test_differential_extension_switch_failure_rolls_back_accurately(
+    app_paths: AppPaths, fake_adapter: FakeSystemAdapter
+) -> None:
+    # W-21: If a switch with shared + differential extensions fails midway,
+    # undo restores the exact initial enabled set without flickering shared.
+    shared_dock = "ubuntu-dock@ubuntu.com"
+    old_only = "user-theme@gnome-shell-extensions.gcampax.github.com"
+    new_first = "blur-my-shell@aunetx"
+    new_second = "rounded-window-corners@fxgn"
+    fake_adapter.installed_extensions.update(
+        {shared_dock, old_only, new_first, new_second}
+    )
+    fake_adapter.enabled_extensions = {
+        shared_dock,
+        old_only,
+        DAILY_CLIPBOARD_EXT,
+    }
+    before_exts = set(fake_adapter.enabled_extensions)
+
+    harness = _Harness(app_paths, fake_adapter)
+    harness.baseline.capture()
+    harness.add_profile(
+        "glass-target",
+        gtk4_mode=Gtk4Mode.NONE,
+        extensions=(shared_dock, new_first, new_second),
+    )
+    fake_adapter.clear_logs()
+    fake_adapter.inject_failure(
+        "enable_extension", new_second, RuntimeError("second enable failed")
+    )
+
+    with pytest.raises(SwitchFailedError) as exc_info:
+        harness.switcher.apply("glass-target", SwitchOptions())
+
+    assert exc_info.value.step == "enable-extension"
+    assert exc_info.value.rolled_back is True
+    assert fake_adapter.enabled_extensions == before_exts
+    touched_dock = [
+        c for c in fake_adapter.write_calls if c.target == shared_dock
+    ]
+    assert touched_dock == []

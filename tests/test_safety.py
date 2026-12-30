@@ -284,6 +284,13 @@ def test_unidirectional_layer_dependencies_and_lazy_gi_import() -> None:
                     "theme_craft.models"
                 )
 
+    for path in (SRC_ROOT / "core").rglob("*.py"):
+        mods = _imported_modules(ast.parse(path.read_text(encoding="utf-8")))
+        assert "gi" not in mods and "gi.repository" not in mods
+        assert not any(
+            m.startswith(("theme_craft.cli", "theme_craft.ui")) for m in mods
+        ), f"{path} must not import presentation layer"
+
     for layer in ("cli", "ui"):
         for path in (SRC_ROOT / layer).rglob("*.py"):
             _assert_presentation_imports_safe(layer, path)
@@ -321,3 +328,28 @@ def test_theme_craft_gtk4_dir_isolates_gtk4_without_touching_xdg_config(
         }
     )
     assert fallback_paths.gtk4_config_dir == real_config / "gtk-4.0"
+
+
+def test_builtin_curated_packages_strictly_obey_all_safety_red_lines(
+    tmp_path: Path,
+) -> None:
+    # S-09: Built-in curated catalog packages contain zero scripts/binaries
+    # and reference exclusively MANAGED_EXTENSION_UUIDS.
+    from fakes import FakeSystemAdapter
+    from theme_craft.core.builtin_catalog import (
+        builtin_catalog_dir,
+        verify_builtin_catalog,
+    )
+    from theme_craft.core.service import ThemeCraftService
+
+    svc = ThemeCraftService(AppPaths.under_root(tmp_path), FakeSystemAdapter())
+    cat_dir = builtin_catalog_dir()
+    items = verify_builtin_catalog(cat_dir)
+    assert len(items) == 3
+    for item in items:
+        pkg_path = cat_dir / item.download_url
+        report = svc.inspect_package(pkg_path)
+        assert report.is_safe is True, f"{item.item_id}: {report.errors}"
+        imported = svc.import_package(pkg_path)
+        assert set(imported.profile.extensions) <= MANAGED_EXTENSION_UUIDS
+        assert imported.profile.locked is False

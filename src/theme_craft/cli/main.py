@@ -19,6 +19,7 @@ from theme_craft.cli.commands import (
     handle_rollback,
     handle_save,
     handle_status,
+    handle_store,
 )
 from theme_craft.cli.output import (
     EXIT_OK,
@@ -45,6 +46,7 @@ _HANDLERS: dict[str, CommandHandler] = {
     "rollback": handle_rollback,
     "export": handle_export,
     "import": handle_import,
+    "store": handle_store,
 }
 
 
@@ -56,12 +58,14 @@ def _parse_components(text: str) -> frozenset[ThemeComponent]:
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
-def _build_format_parent() -> argparse.ArgumentParser:
-    """Allow ``--format`` to appear after a subcommand as well as before."""
+def _build_format_parent(
+    dest: str = "sub_output_format",
+) -> argparse.ArgumentParser:
+    """Allow ``--format`` to appear after top-level or nested subcommands."""
     parent = argparse.ArgumentParser(add_help=False)
     parent.add_argument(
         "--format",
-        dest="sub_output_format",
+        dest=dest,
         choices=("text", "json"),
         default=None,
         help="输出格式：text（默认）或 json",
@@ -126,6 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_delete_subparser(subparsers, fmt_parent)
     _add_export_subparser(subparsers, fmt_parent)
     _add_import_subparser(subparsers, fmt_parent)
+    _add_store_subparser(subparsers, fmt_parent)
 
     subparsers.add_parser(
         "rollback",
@@ -273,9 +278,110 @@ def _add_import_subparser(
     )
 
 
+def _add_store_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    fmt_parent: argparse.ArgumentParser,
+) -> None:
+    """Register the ``store`` subcommand and ``list/install/config`` verbs."""
+    nested_fmt = _build_format_parent("nested_output_format")
+    store_parser = subparsers.add_parser(
+        "store",
+        parents=[fmt_parent],
+        help="浏览在线/内置主题商店、一键安全安装方案或配置 HTTP 代理",
+    )
+    store_sub = store_parser.add_subparsers(
+        dest="store_action",
+        required=True,
+        metavar="<action>",
+    )
+
+    list_parser = store_sub.add_parser(
+        "list",
+        parents=[nested_fmt],
+        help="列出并筛选主题商店目录中的精选方案",
+    )
+    list_parser.add_argument(
+        "--query",
+        default="",
+        metavar="TEXT",
+        help="按关键词（名称、描述、作者或标签）搜索",
+    )
+    list_parser.add_argument(
+        "--tag",
+        default=None,
+        metavar="TAG",
+        help="按风格标签过滤（如 macos、windows、dark、light）",
+    )
+
+    install_parser = store_sub.add_parser(
+        "install",
+        parents=[nested_fmt],
+        help="下载、校验 SHA-256、安全预检并原子安装商店主题方案",
+    )
+    install_parser.add_argument(
+        "theme_id",
+        metavar="<theme_id>",
+        help="待安装的商店方案 ID（如 macos-glass、win11-fluent、geek-dark）",
+    )
+    install_parser.add_argument(
+        "--id",
+        dest="target_id",
+        default=None,
+        metavar="NEW_ID",
+        help="以指定的新方案 ID 重命名安装",
+    )
+    install_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="允许覆盖本机已存在的同名非锁定方案",
+    )
+    install_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅下载校验并执行只读安全预检，不写入本地档案库并自动清理临时包",
+    )
+
+    config_parser = store_sub.add_parser(
+        "config",
+        parents=[nested_fmt],
+        help="查看或更新主题商店来源（builtin/remote）及 HTTP 代理设置",
+    )
+    config_parser.add_argument(
+        "--source",
+        choices=("builtin", "remote"),
+        default=None,
+        help="切换商店目录来源：builtin（内置精选）或 remote（远程 HTTPS）",
+    )
+    config_parser.add_argument(
+        "--catalog-url",
+        dest="catalog_url",
+        default=None,
+        metavar="URL",
+        help="自定义远程目录 index.json 的 https:// 地址",
+    )
+    proxy_group = config_parser.add_mutually_exclusive_group()
+    proxy_group.add_argument(
+        "--proxy",
+        dest="proxy_url",
+        default=None,
+        metavar="URL",
+        help="可选 HTTP/HTTPS 代理地址（如 http://127.0.0.1:7890）",
+    )
+    proxy_group.add_argument(
+        "--clear-proxy",
+        dest="clear_proxy",
+        action="store_true",
+        help="清除已配置的独立 HTTP 代理，恢复使用系统默认网络环境",
+    )
+
+
 def _resolve_format(args: argparse.Namespace) -> OutputFormat:
     """Pick the active output format from top-level or subcommand flags."""
-    raw = getattr(args, "sub_output_format", None) or args.output_format
+    raw = (
+        getattr(args, "nested_output_format", None)
+        or getattr(args, "sub_output_format", None)
+        or args.output_format
+    )
     return OutputFormat(raw)
 
 

@@ -430,11 +430,16 @@ class _ImportPreflightDialogState:
         ctx: UiContext,
         report: ImportInspectionReport,
         existing_rows: Sequence[ProfileRowViewModel],
+        *,
+        cleanup_archive: Callable[[], None] | None = None,
     ) -> None:
         """Build the preflight inspection ``Adw.Dialog``."""
         self._ctx = ctx
         self._report = report
         self._existing = tuple(existing_rows)
+        self._cleanup_archive = cleanup_archive
+        self._import_dispatched = False
+        self._cleaned_up = False
         self._vm: ImportPreflightViewModel = build_import_preflight_view(
             report, self._existing
         )
@@ -442,6 +447,7 @@ class _ImportPreflightDialogState:
             title="主题包导入安全预检报告",
             content_width=520,
         )
+        self.dialog.connect("closed", self._on_dialog_closed)
         self.id_row = Adw.EntryRow(
             title="导入目标方案 ID",
             text=self._vm.initial_profile_id,
@@ -600,19 +606,35 @@ class _ImportPreflightDialogState:
             self._ctx.show_toast(feedback.toast)
             return
 
+        self._import_dispatched = True
         self.dialog.close()
         self._dispatch_import(request)
+
+    def _run_cleanup_once(self) -> None:
+        """Invoke ``cleanup_archive`` at most once for temporary downloads."""
+        if self._cleaned_up or self._cleanup_archive is None:
+            return
+        self._cleaned_up = True
+        self._cleanup_archive()
+
+    def _on_dialog_closed(self, _dialog: Adw.Dialog) -> None:
+        """Clean up temporary store archives if preflight was cancelled."""
+        if not self._import_dispatched:
+            self._run_cleanup_once()
 
     def _dispatch_import(self, request: ImportTargetRequest) -> None:
         """Execute ``service.import_package`` on the background worker."""
         archive_path = self._report.archive_path
 
         def _work() -> ImportReport:
-            return self._ctx.service.import_package(
-                archive_path,
-                target_id=request.target_id,
-                overwrite=request.overwrite,
-            )
+            try:
+                return self._ctx.service.import_package(
+                    archive_path,
+                    target_id=request.target_id,
+                    overwrite=request.overwrite,
+                )
+            finally:
+                self._run_cleanup_once()
 
         def _done(imported: ImportReport) -> None:
             verb = "已覆盖导入" if imported.overwritten else "已导入"
@@ -621,23 +643,31 @@ class _ImportPreflightDialogState:
                 f"（{imported.profile.profile_id}）"
             )
 
-        self._ctx.run_task(
+        started = self._ctx.run_task(
             f"正在安全导入主题方案「{request.target_id}」",
             _work,
             on_done=_done,
         )
+        if not started:
+            self._run_cleanup_once()
 
 
 def present_import_preflight_dialog(
     ctx: UiContext,
     report: ImportInspectionReport,
+    *,
+    cleanup_archive: Callable[[], None] | None = None,
 ) -> None:
     """Present the modal ``.utheme.zip`` preflight inspection dialog.
 
     Args:
         ctx: Shared window UI context.
         report: Read-only preflight inspection report.
+        cleanup_archive: Optional callback deleting temporary store files once
+            import finishes or the dialog is dismissed.
     """
     existing_rows = build_profile_rows(ctx.service)
-    state = _ImportPreflightDialogState(ctx, report, existing_rows)
+    state = _ImportPreflightDialogState(
+        ctx, report, existing_rows, cleanup_archive=cleanup_archive
+    )
     state.dialog.present(ctx.parent_widget)
