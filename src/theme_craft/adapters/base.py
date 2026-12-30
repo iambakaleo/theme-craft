@@ -96,3 +96,7 @@ class SystemAdapter(Protocol):
     def disable_extension(self, uuid: str) -> None:
         """Disable a managed extension."""
         ...
+
+    def suppress_extension_in_dconf(self, uuid: str) -> bool:
+        """Append ``uuid`` to ``/org/gnome/shell/disabled-extensions``."""
+        ...

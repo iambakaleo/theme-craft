@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+import urllib.request
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from theme_craft.adapters.base import SystemAdapter
@@ -20,10 +22,12 @@ from theme_craft.core.backup import (
     read_appearance_settings,
 )
 from theme_craft.core.constants import (
+    EXTENSIONS_ORG_BASE_URL,
     GTK4_CONFIG_DIR_NAME,
     MANAGED_EXTENSIONS,
     NATIVE_PROFILE_ID,
     SAFETY_RED_LINES,
+    deduplicate_extensions_by_slot,
 )
 from theme_craft.core.crash_log import CrashLogManager
 from theme_craft.core.desktop_integration import (
@@ -31,6 +35,7 @@ from theme_craft.core.desktop_integration import (
     install_desktop_integration,
     uninstall_desktop_integration,
 )
+from theme_craft.core.extensions_manager import ExtensionsManager
 from theme_craft.core.fs import exclusive_lock
 from theme_craft.core.gtk4_manager import Gtk4Manager
 from theme_craft.core.packager import ThemePackager
@@ -50,6 +55,7 @@ from theme_craft.core.store_api import (
     ThemeStoreProvider,
 )
 from theme_craft.core.switcher import ThemeSwitcher
+from theme_craft.core.tweaker import VisualTweaker, parse_tweak_assignment
 from theme_craft.core.validation import require_valid_profile_id
 from theme_craft.errors import (
     AdapterError,
@@ -62,8 +68,17 @@ from theme_craft.models.desktop import (
     DesktopIntegrationReport,
     DesktopIntegrationStatus,
 )
-from theme_craft.models.enums import Gtk4Mode, StoreSource
-from theme_craft.models.extension import ExtensionStatus, ManagedExtension
+from theme_craft.models.enums import Gtk4Mode, StoreSource, TweakPreset
+from theme_craft.models.extension import (
+    ExtensionCleanReport,
+    ExtensionDeploymentPlan,
+    ExtensionInstallReport,
+    ExtensionReconcileReport,
+    ExtensionsOverview,
+    ExtensionStatus,
+    ExtensionToggleReport,
+    ManagedExtension,
+)
 from theme_craft.models.options import SwitchOptions
 from theme_craft.models.packaging import (
     ExportReport,
@@ -72,6 +87,7 @@ from theme_craft.models.packaging import (
 )
 from theme_craft.models.profile import Gtk4Assets, ProfileSummary, ThemeProfile
 from theme_craft.models.results import SwitchPlan, SwitchReport
+from theme_craft.models.settings import SettingValue
 from theme_craft.models.state import (
     DeleteReport,
     Gtk4Entry,
@@ -83,6 +99,11 @@ from theme_craft.models.store import (
     PreparedStoreInstall,
     StoreItem,
 )
+from theme_craft.models.tweaker import (
+    TweakApplyReport,
+    TweakDiscardReport,
+    TweakStateReport,
+)
 
 
 class ThemeCraftService:
@@ -93,6 +114,9 @@ class ThemeCraftService:
         paths: AppPaths,
         adapter: SystemAdapter,
         store_provider: ThemeStoreProvider | None = None,
+        *,
+        extension_opener: urllib.request.OpenerDirector | None = None,
+        extension_api_base_url: str = EXTENSIONS_ORG_BASE_URL,
     ) -> None:
         """Wire every core component.
 
@@ -100,6 +124,8 @@ class ThemeCraftService:
             paths: Application paths.
             adapter: System adapter (real or fake).
             store_provider: Online store provider (phase two).
+            extension_opener: Optional ``urllib`` opener for E.G.O. unit tests.
+            extension_api_base_url: HTTPS base URL for GNOME Extensions API.
         """
         self._paths = paths
         self._adapter = adapter
@@ -123,6 +149,21 @@ class ThemeCraftService:
         )
         self._settings = SettingsStore(paths)
         self._crash_logs = CrashLogManager(paths, self._settings)
+        self._extensions = ExtensionsManager(
+            paths=paths,
+            adapter=adapter,
+            profiles=self._profiles,
+            settings=self._settings,
+            api_base_url=extension_api_base_url,
+            opener=extension_opener,
+        )
+        self._tweaker = VisualTweaker(
+            paths=paths,
+            adapter=adapter,
+            profiles=self._profiles,
+            baseline=self._baseline,
+            state=self._state,
+        )
         self._custom_store_provider = store_provider
 
     @classmethod
@@ -280,11 +321,18 @@ class ThemeCraftService:
         Returns:
             The switch report.
         """
-        return self._switcher.apply(profile_id, options or SwitchOptions())
+        opts = options or SwitchOptions()
+        report = self._switcher.apply(profile_id, opts)
+        if not report.dry_run:
+            self._tweaker.clear_override_state()
+        return report
 
     def rollback(self) -> SwitchReport:
         """Undo the last successful switch."""
-        return self._switcher.rollback_last()
+        report = self._switcher.rollback_last()
+        if not report.dry_run:
+            self._tweaker.clear_override_state()
+        return report
 
     def plan_rollback(self) -> SwitchPlan:
         """Return the read-only plan of :meth:`rollback`."""
@@ -337,7 +385,9 @@ class ThemeCraftService:
     ) -> ThemeProfile:
         """Read the desktop, export GTK4 assets and write the profile."""
         values = read_appearance_settings(self._adapter)
-        extensions = enabled_managed_extensions(self._adapter)
+        extensions = deduplicate_extensions_by_slot(
+            enabled_managed_extensions(self._adapter)
+        )
         profile = ThemeProfile(
             profile_id=profile_id,
             name=name,
@@ -345,11 +395,16 @@ class ThemeCraftService:
             appearance=drop_invalid_wallpaper(appearance_from_values(values)),
             layout=layout_from_values(values),
             gtk4=self._export_gtk4(self._profiles.profile_dir(profile_id)),
-            extensions=tuple(sorted(extensions)),
+            extensions=extensions,
         )
-        if update:
-            return self._profiles.update(profile)
-        return self._profiles.create(profile)
+        stored = (
+            self._profiles.update(profile)
+            if update
+            else self._profiles.create(profile)
+        )
+        if update and self._state.load_state().active_profile_id == profile_id:
+            self._tweaker.clear_override_state()
+        return stored
 
     def _export_gtk4(self, profile_dir: Path) -> Gtk4Assets:
         """Copy intact managed GTK4 entries into ``profile_dir``."""
@@ -736,3 +791,136 @@ class ThemeCraftService:
     def uninstall_crash_hooks(self) -> None:
         """Restore previous ``sys`` and ``threading`` exception hooks."""
         self._crash_logs.uninstall_hooks()
+
+    # -- visual tweaker (TranslucentTB-style layered overrides) --------------
+
+    @staticmethod
+    def parse_tweak_assignments(
+        tokens: Sequence[str],
+    ) -> dict[str, SettingValue]:
+        """Parse and validate CLI ``<key>=<val>`` tokens into a mapping."""
+        if not tokens:
+            return {}
+        parsed: dict[str, SettingValue] = {}
+        for token in tokens:
+            key_id, value = parse_tweak_assignment(token)
+            parsed[key_id] = value
+        return parsed
+
+    def get_tweak_state(self) -> TweakStateReport:
+        """Return live tweakable values, lock flag and dirty override state."""
+        pending = frozenset(self._extensions.load_ledger().pending_enable)
+        return self._tweaker.get_state(pending_extensions=pending)
+
+    def apply_tweaks(
+        self,
+        updates: Mapping[str, object],
+        *,
+        dry_run: bool = False,
+    ) -> TweakApplyReport:
+        """Apply whitelisted tweak updates via atomic ``dconf load``."""
+        if dry_run:
+            return self._tweaker.apply_tweaks(updates, dry_run=True)
+        with exclusive_lock(self._paths.lock_file):
+            return self._tweaker.apply_tweaks(updates, dry_run=False)
+
+    def apply_tweak_preset(
+        self,
+        preset: TweakPreset | str,
+        *,
+        dry_run: bool = False,
+    ) -> TweakApplyReport:
+        """Apply a TranslucentTB visual or Ubuntu Dock pain-point preset."""
+        if dry_run:
+            return self._tweaker.apply_preset(preset, dry_run=True)
+        with exclusive_lock(self._paths.lock_file):
+            return self._tweaker.apply_preset(preset, dry_run=False)
+
+    def commit_tweaks_to_active(self) -> ThemeProfile:
+        """Merge active tweak overrides into the current unlocked profile."""
+        with exclusive_lock(self._paths.lock_file):
+            return self._tweaker.commit_overrides_to_active()
+
+    def save_tweaks_as_profile(
+        self,
+        profile_id: str,
+        *,
+        name: str | None = None,
+        description: str = "",
+    ) -> ThemeProfile:
+        """Clone current baseline + tweak overrides into a new active theme."""
+        with exclusive_lock(self._paths.lock_file):
+            return self._tweaker.save_overrides_as_profile(
+                profile_id, name=name, description=description
+            )
+
+    def discard_tweaks(self, *, dry_run: bool = False) -> TweakDiscardReport:
+        """Atomically restore pre-tweak baseline values and clear overrides."""
+        if dry_run:
+            return self._tweaker.discard_overrides(dry_run=True)
+        with exclusive_lock(self._paths.lock_file):
+            return self._tweaker.discard_overrides(dry_run=False)
+
+    # -- managed extension lifecycle, Wayland queue & safe clean -------------
+
+    def get_extensions_overview(self) -> ExtensionsOverview:
+        """Return slot, ownership and Wayland-queue status of all 12 items."""
+        return self._extensions.get_extensions_status()
+
+    def plan_profile_extensions(
+        self, profile_id: str
+    ) -> ExtensionDeploymentPlan:
+        """Build the 4-bucket pre-deployment plan for ``profile_id``."""
+        return self._extensions.plan_extensions_for_profile(profile_id)
+
+    def plan_install_extensions(
+        self, uuids: Sequence[str]
+    ) -> ExtensionDeploymentPlan:
+        """Build a pre-deployment plan for an explicit list of ``uuids``."""
+        return self._extensions.plan_install_extensions(uuids)
+
+    def install_managed_extensions(
+        self,
+        uuids: Sequence[str],
+        *,
+        dry_run: bool = False,
+    ) -> ExtensionInstallReport:
+        """Download, validate and install whitelisted extensions from E.G.O."""
+        if dry_run:
+            return self._extensions.install_extensions(uuids, dry_run=True)
+        with exclusive_lock(self._paths.lock_file):
+            return self._extensions.install_extensions(uuids, dry_run=False)
+
+    def toggle_managed_extension(
+        self,
+        uuid: str,
+        *,
+        enabled: bool,
+        dry_run: bool = False,
+    ) -> ExtensionToggleReport:
+        """Enable or disable a single whitelisted managed extension."""
+        if dry_run:
+            return self._extensions.toggle_extension(
+                uuid, enabled=enabled, dry_run=True
+            )
+        with exclusive_lock(self._paths.lock_file):
+            return self._extensions.toggle_extension(
+                uuid, enabled=enabled, dry_run=False
+            )
+
+    def clean_managed_extension(
+        self,
+        uuid: str,
+        *,
+        dry_run: bool = False,
+    ) -> ExtensionCleanReport:
+        """Uninstall tool-owned extensions or safely reset system/user ones."""
+        if dry_run:
+            return self._extensions.clean_extension(uuid, dry_run=True)
+        with exclusive_lock(self._paths.lock_file):
+            return self._extensions.clean_extension(uuid, dry_run=False)
+
+    def reconcile_pending_extensions(self) -> ExtensionReconcileReport:
+        """Enable queued Wayland extensions now loaded by GNOME Shell."""
+        with exclusive_lock(self._paths.lock_file):
+            return self._extensions.reconcile_pending_extensions()

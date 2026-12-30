@@ -7,15 +7,21 @@ in) and nothing in it is ever executed.
 
 from __future__ import annotations
 
+import math
 from enum import Enum
 from pathlib import Path
 from typing import TypeVar
 
 from theme_craft.core.constants import (
+    EXTENSION_SLOTS_BY_UUID,
     LOCKED_PROFILE_IDS,
     MANAGED_EXTENSION_UUIDS,
     MANIFEST_SCHEMA_VERSION,
+    MAX_BLUR_SIGMA,
     MAX_MANIFEST_BYTES,
+    MAX_OPACITY,
+    MIN_BLUR_SIGMA,
+    MIN_OPACITY,
 )
 from theme_craft.core.fs import read_json
 from theme_craft.core.validation import (
@@ -25,7 +31,14 @@ from theme_craft.core.validation import (
     validate_wallpaper_uri,
 )
 from theme_craft.errors import ManifestError
-from theme_craft.models.enums import ColorScheme, DockPosition, Gtk4Mode
+from theme_craft.models.enums import (
+    ColorScheme,
+    DockClickAction,
+    DockPosition,
+    DockTransparencyMode,
+    ExtensionSlot,
+    Gtk4Mode,
+)
 from theme_craft.models.profile import (
     DEFAULT_GTK4_ENTRIES,
     Gtk4Assets,
@@ -34,6 +47,7 @@ from theme_craft.models.profile import (
 from theme_craft.models.results import ValidationIssue, ValidationResult
 from theme_craft.models.settings import (
     AppearanceSettings,
+    BlurSettings,
     DockSettings,
     FontSettings,
     LayoutSettings,
@@ -75,13 +89,32 @@ _APPEARANCE_FIELDS = frozenset(
         "accent_color",
         "wallpaper",
         "fonts",
+        "blur",
     }
 )
 _WALLPAPER_FIELDS = frozenset({"uri", "uri_dark", "options"})
 _FONT_FIELDS = frozenset({"interface", "document", "monospace", "titlebar"})
+_BLUR_FIELDS = frozenset(
+    {
+        "panel_blur",
+        "panel_sigma",
+        "panel_brightness",
+        "dock_blur",
+        "dock_sigma",
+    }
+)
 _LAYOUT_FIELDS = frozenset({"button_layout", "dock"})
 _DOCK_FIELDS = frozenset(
-    {"position", "icon_size", "extend_height", "fixed", "autohide"}
+    {
+        "position",
+        "icon_size",
+        "extend_height",
+        "fixed",
+        "autohide",
+        "click_action",
+        "transparency_mode",
+        "background_opacity",
+    }
 )
 _GTK4_FIELDS = frozenset({"mode", "source_dir", "entries"})
 
@@ -179,6 +212,22 @@ class _Reader:
             return None
         return value
 
+    def optional_float(
+        self, name: str, minimum: float, maximum: float
+    ) -> float | None:
+        """Return a finite float within ``[minimum, maximum]`` or ``None``."""
+        value = self._get(name, required=False)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            self._error("type", "必须是浮点数", name)
+            return None
+        numeric = float(value)
+        if not math.isfinite(numeric) or not minimum <= numeric <= maximum:
+            self._error("range", f"必须在 {minimum}-{maximum} 之间", name)
+            return None
+        return numeric
+
     def optional_enum(self, name: str, enum_type: type[EnumT]) -> EnumT | None:
         """Return an enum member parsed from its value, or ``None``."""
         value = self.optional_text(name)
@@ -242,6 +291,24 @@ def _parse_fonts(reader: _Reader) -> FontSettings:
     )
 
 
+def _parse_blur(reader: _Reader) -> BlurSettings:
+    """Parse ``appearance.blur``."""
+    reader.check_fields(_BLUR_FIELDS)
+    return BlurSettings(
+        panel_blur=reader.optional_bool("panel_blur"),
+        panel_sigma=reader.optional_int(
+            "panel_sigma", MIN_BLUR_SIGMA, MAX_BLUR_SIGMA
+        ),
+        panel_brightness=reader.optional_float(
+            "panel_brightness", MIN_OPACITY, MAX_OPACITY
+        ),
+        dock_blur=reader.optional_bool("dock_blur"),
+        dock_sigma=reader.optional_int(
+            "dock_sigma", MIN_BLUR_SIGMA, MAX_BLUR_SIGMA
+        ),
+    )
+
+
 def _parse_appearance(reader: _Reader) -> AppearanceSettings:
     """Parse the ``appearance`` section."""
     reader.check_fields(_APPEARANCE_FIELDS)
@@ -254,6 +321,7 @@ def _parse_appearance(reader: _Reader) -> AppearanceSettings:
         accent_color=reader.optional_text("accent_color"),
         wallpaper=_parse_wallpaper(reader.section("wallpaper")),
         fonts=_parse_fonts(reader.section("fonts")),
+        blur=_parse_blur(reader.section("blur")),
     )
 
 
@@ -272,6 +340,13 @@ def _parse_layout(reader: _Reader) -> LayoutSettings:
             extend_height=dock.optional_bool("extend_height"),
             fixed=dock.optional_bool("fixed"),
             autohide=dock.optional_bool("autohide"),
+            click_action=dock.optional_enum("click_action", DockClickAction),
+            transparency_mode=dock.optional_enum(
+                "transparency_mode", DockTransparencyMode
+            ),
+            background_opacity=dock.optional_float(
+                "background_opacity", MIN_OPACITY, MAX_OPACITY
+            ),
         ),
     )
 
@@ -304,8 +379,9 @@ def _parse_gtk4(reader: _Reader) -> Gtk4Assets:
 
 
 def _parse_extensions(reader: _Reader) -> tuple[str, ...]:
-    """Parse ``extensions``; only managed-pool UUIDs are accepted."""
+    """Parse ``extensions`` and enforce pool and slot constraints."""
     extensions = reader.text_list("extensions") or ()
+    slot_owners: dict[ExtensionSlot, str] = {}
     for index, uuid in enumerate(extensions):
         if uuid not in MANAGED_EXTENSION_UUIDS:
             issue = ValidationIssue.error(
@@ -314,6 +390,19 @@ def _parse_extensions(reader: _Reader) -> tuple[str, ...]:
                 f"extensions[{index}]",
             )
             reader.add(ValidationResult((issue,)))
+            continue
+        slot = EXTENSION_SLOTS_BY_UUID[uuid]
+        previous = slot_owners.get(slot)
+        if previous is not None and previous != uuid:
+            issue = ValidationIssue.error(
+                "extension-slot-conflict",
+                f"互斥槽位 {slot.value!r} 冲突：不能同时声明 "
+                f"{previous!r} 与 {uuid!r}",
+                f"extensions[{index}]",
+            )
+            reader.add(ValidationResult((issue,)))
+        else:
+            slot_owners[slot] = uuid
     _check_unique(reader, extensions, "extensions")
     return extensions
 
@@ -416,7 +505,7 @@ def _enum_or_none(member: Enum | None) -> str | None:
 
 def _serialize_appearance(look: AppearanceSettings) -> dict[str, object]:
     """Serialise the ``appearance`` section."""
-    return {
+    payload: dict[str, object] = {
         "gtk_theme": look.gtk_theme,
         "icon_theme": look.icon_theme,
         "cursor_theme": look.cursor_theme,
@@ -435,20 +524,38 @@ def _serialize_appearance(look: AppearanceSettings) -> dict[str, object]:
             "titlebar": look.fonts.titlebar,
         },
     }
+    if look.blur.has_any():
+        payload["blur"] = {
+            "panel_blur": look.blur.panel_blur,
+            "panel_sigma": look.blur.panel_sigma,
+            "panel_brightness": look.blur.panel_brightness,
+            "dock_blur": look.blur.dock_blur,
+            "dock_sigma": look.blur.dock_sigma,
+        }
+    return payload
 
 
 def _serialize_layout(layout: LayoutSettings) -> dict[str, object]:
     """Serialise the ``layout`` section."""
     dock = layout.dock
+    dock_payload: dict[str, object] = {
+        "position": _enum_or_none(dock.position),
+        "icon_size": dock.icon_size,
+        "extend_height": dock.extend_height,
+        "fixed": dock.fixed,
+        "autohide": dock.autohide,
+    }
+    if dock.click_action is not None:
+        dock_payload["click_action"] = _enum_or_none(dock.click_action)
+    if dock.transparency_mode is not None:
+        dock_payload["transparency_mode"] = _enum_or_none(
+            dock.transparency_mode
+        )
+    if dock.background_opacity is not None:
+        dock_payload["background_opacity"] = dock.background_opacity
     return {
         "button_layout": layout.button_layout,
-        "dock": {
-            "position": _enum_or_none(dock.position),
-            "icon_size": dock.icon_size,
-            "extend_height": dock.extend_height,
-            "fixed": dock.fixed,
-            "autohide": dock.autohide,
-        },
+        "dock": dock_payload,
     }
 
 

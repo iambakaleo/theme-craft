@@ -7,7 +7,8 @@ view transformation, form validation and error mapping directly.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import threading
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 from theme_craft.core.constants import (
     LOCKED_PROFILE_IDS,
     MANAGED_EXTENSIONS,
+    MANAGED_EXTENSIONS_BY_UUID,
     NATIVE_PROFILE_ID,
     PACKAGE_EXTENSION,
     PROFILE_ID_PATTERN,
@@ -59,11 +61,22 @@ from theme_craft.models import (
     ALL_COMPONENTS,
     AppSettings,
     DesktopIntegrationStatus,
+    DockClickAction,
+    DockPosition,
+    DockTransparencyMode,
+    ExtensionDeploymentPlan,
+    ExtensionOwnership,
+    ExtensionSlot,
+    ExtensionsOverview,
     ImportInspectionReport,
+    ManagedExtensionDetail,
     ProfileSummary,
+    SettingValue,
     StoreSource,
     SwitchOptions,
     ThemeComponent,
+    TweakPreset,
+    TweakStateReport,
 )
 
 _MAX_FORM_TEXT_LENGTH = 1024
@@ -1906,4 +1919,616 @@ def build_safe_mode_view(
         has_baseline=has_baseline,
         actions=actions,
         diagnostics=build_diagnostics_view(service),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Relay 2: 200ms DebouncedBatcher & Tweaker + Extensions View Models
+# ---------------------------------------------------------------------------
+
+DEFAULT_DEBOUNCE_MS = 200
+TimerArmer = Callable[[int, Callable[[], None]], int]
+TimerCanceller = Callable[[int], None]
+
+
+class DebouncedBatcher:
+    """Coalesce high-frequency slider/switch updates over a 200ms window.
+
+    Pure-Python scheduler with injectable ``arm_timer`` / ``cancel_timer``
+    hooks (bound to ``GLib.timeout_add`` / ``GLib.source_remove`` in GTK4, or
+    a deterministic clock in unit tests, falling back to cancelable
+    ``threading.Timer`` when omitted).
+    """
+
+    def __init__(
+        self,
+        on_flush: Callable[[dict[str, SettingValue]], None],
+        *,
+        delay_ms: int = DEFAULT_DEBOUNCE_MS,
+        arm_timer: TimerArmer | None = None,
+        cancel_timer: TimerCanceller | None = None,
+    ) -> None:
+        """Initialise the debouncer.
+
+        Args:
+            on_flush: Callback receiving the merged ``key_id -> value`` dict.
+            delay_ms: Quiet-period window in milliseconds (defaults to 200).
+            arm_timer: Optional timer installer ``(delay_ms, cb) -> handle``.
+            cancel_timer: Optional timer canceller ``(handle) -> None``.
+
+        Raises:
+            ValueError: If ``delay_ms <= 0`` or only one timer hook is given.
+        """
+        if delay_ms <= 0:
+            raise ValueError("防抖延迟毫秒数必须为正整数")
+        if (arm_timer is None) != (cancel_timer is None):
+            raise ValueError(
+                "arm_timer 与 cancel_timer 必须同时提供或同时省略"
+            )
+        self._on_flush = on_flush
+        self._delay_ms = delay_ms
+        self._arm_custom = arm_timer
+        self._cancel_custom = cancel_timer
+        self._lock = threading.Lock()
+        self._pending: dict[str, SettingValue] = {}
+        self._custom_handle: int | None = None
+        self._thread_timer: threading.Timer | None = None
+        self._generation = 0
+
+    @property
+    def delay_ms(self) -> int:
+        """Configured debounce window in milliseconds."""
+        return self._delay_ms
+
+    @property
+    def has_pending(self) -> bool:
+        """Return ``True`` when buffered updates await flushing."""
+        with self._lock:
+            return bool(self._pending)
+
+    def pending_snapshot(self) -> dict[str, SettingValue]:
+        """Return a shallow copy of buffered updates without flushing."""
+        with self._lock:
+            return dict(self._pending)
+
+    def schedule(self, key_id: str, value: SettingValue) -> None:
+        """Buffer ``key_id = value`` and reset the 200ms quiet timer."""
+        self.schedule_many({key_id: value})
+
+    def schedule_many(self, updates: Mapping[str, SettingValue]) -> None:
+        """Buffer ``updates`` and restart the 200ms quiet timer."""
+        if not updates:
+            return
+        with self._lock:
+            self._cancel_locked()
+            self._pending.update(updates)
+            self._generation += 1
+            gen = self._generation
+            if self._arm_custom is not None:
+                self._custom_handle = self._arm_custom(
+                    self._delay_ms,
+                    lambda g=gen: self._on_timer_fired(g),
+                )
+            else:
+                timer = threading.Timer(
+                    self._delay_ms / 1000.0,
+                    self._on_timer_fired,
+                    args=(gen,),
+                )
+                timer.daemon = True
+                self._thread_timer = timer
+                timer.start()
+
+    def flush(self) -> bool:
+        """Cancel any armed timer and immediately flush pending updates.
+
+        Returns:
+            ``True`` if a non-empty batch was flushed; ``False`` otherwise.
+        """
+        with self._lock:
+            self._cancel_locked()
+            if not self._pending:
+                return False
+            batch = dict(self._pending)
+            self._pending.clear()
+            self._generation += 1
+        self._on_flush(batch)
+        return True
+
+    def cancel(self) -> None:
+        """Cancel any armed timer and discard buffered updates."""
+        with self._lock:
+            self._cancel_locked()
+            self._pending.clear()
+            self._generation += 1
+
+    def _cancel_locked(self) -> None:
+        """Cancel the active timer while holding ``self._lock``."""
+        if self._custom_handle is not None and self._cancel_custom is not None:
+            handle = self._custom_handle
+            self._custom_handle = None
+            self._cancel_custom(handle)
+        if self._thread_timer is not None:
+            timer = self._thread_timer
+            self._thread_timer = None
+            timer.cancel()
+
+    def _on_timer_fired(self, generation: int) -> None:
+        """Deliver buffered batch if ``generation`` is still current."""
+        with self._lock:
+            if generation != self._generation or not self._pending:
+                return
+            self._custom_handle = None
+            self._thread_timer = None
+            batch = dict(self._pending)
+            self._pending.clear()
+        self._on_flush(batch)
+
+
+@dataclass(frozen=True, slots=True)
+class DirtyBannerViewModel:
+    """View state for the top dirty-state bar on Tab 4."""
+
+    visible: bool
+    override_count: int
+    headline: str
+    subtitle: str
+    can_commit: bool
+    commit_tooltip: str
+    can_save_as: bool
+    can_discard: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TweakPresetChoiceViewModel:
+    """Metadata for one TranslucentTB visual preset card/button."""
+
+    preset: TweakPreset
+    label: str
+    description: str
+
+
+@dataclass(frozen=True, slots=True)
+class VisualControlsViewModel:
+    """Normalized slider/switch values for the upper Tweaker section."""
+
+    transparency_mode: DockTransparencyMode
+    transparency_index: int
+    background_opacity: float
+    panel_blur: bool
+    panel_sigma: int
+    panel_brightness: float
+    dock_blur: bool
+    dock_sigma: int
+    click_minimize: bool
+    floating_island: bool
+    smart_autohide: bool
+    blur_installed: bool
+    blur_enabled: bool
+    blur_pending: bool
+    show_install_blur_cta: bool
+    blur_notice: str
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedExtensionRowViewModel:
+    """Presentation model for one managed extension row in Tab 4."""
+
+    uuid: str
+    display_name: str
+    slot: ExtensionSlot
+    slot_badge: str
+    ownership: ExtensionOwnership
+    ownership_badge: str
+    status_badge: str
+    subtitle: str
+    installed: bool
+    enabled: bool
+    pending_enable: bool
+    can_install: bool
+    can_toggle: bool
+    toggle_label: str
+    can_clean: bool
+    clean_label: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionInstallConfirmViewModel:
+    """Dialog copy for the mandatory pre-deployment extension confirmation."""
+
+    heading: str
+    body: str
+    confirm_label: str
+    to_download: tuple[str, ...]
+    to_enable: tuple[str, ...]
+    to_disable: tuple[str, ...]
+    pending_relogin: tuple[str, ...]
+    relogin_required: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionCleanConfirmViewModel:
+    """Dialog copy explaining ownership-aware extension cleaning."""
+
+    uuid: str
+    heading: str
+    body: str
+    confirm_label: str
+    destructive: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TweakerPageViewModel:
+    """Complete view model for Tab 4 ('微调与扩展')."""
+
+    dirty_banner: DirtyBannerViewModel
+    presets: tuple[TweakPresetChoiceViewModel, ...]
+    controls: VisualControlsViewModel
+    extensions: tuple[ManagedExtensionRowViewModel, ...]
+    pending_count: int
+    reconcile_subtitle: str
+
+
+TWEAK_PRESET_CHOICES: tuple[TweakPresetChoiceViewModel, ...] = (
+    TweakPresetChoiceViewModel(
+        TweakPreset.NATIVE,
+        "原生默认",
+        "还原 Ubuntu 默认实色/半透顶栏与 Dock 观感",
+    ),
+    TweakPresetChoiceViewModel(
+        TweakPreset.CLEAR,
+        "全透明",
+        "顶栏与 Dock 背景完全透明，最大化呈现桌面壁纸",
+    ),
+    TweakPresetChoiceViewModel(
+        TweakPreset.ACRYLIC,
+        "毛玻璃亚克力",
+        "高质感高斯模糊毛玻璃顶栏与亚克力半透 Dock",
+    ),
+    TweakPresetChoiceViewModel(
+        TweakPreset.DYNAMIC,
+        "动态自适应",
+        "桌面空闲时通透毛玻璃，窗口最大化时自动变回实色",
+    ),
+)
+
+_TRANSPARENCY_COMBO_MODES: tuple[DockTransparencyMode, ...] = (
+    DockTransparencyMode.DEFAULT,
+    DockTransparencyMode.FIXED,
+    DockTransparencyMode.DYNAMIC,
+)
+
+_SLOT_LABELS: dict[ExtensionSlot, str] = {
+    ExtensionSlot.DOCK: "槽位: Dock/任务栏",
+    ExtensionSlot.BLUR: "槽位: 毛玻璃",
+    ExtensionSlot.CORNERS: "槽位: 窗口圆角",
+    ExtensionSlot.MENU: "槽位: 应用菜单",
+    ExtensionSlot.THEME: "槽位: Shell 主题",
+    ExtensionSlot.PANEL: "槽位: 面板微调",
+    ExtensionSlot.TILING: "槽位: 窗口平铺",
+    ExtensionSlot.EFFECTS: "槽位: 窗口动效",
+}
+
+_OWNERSHIP_LABELS: dict[ExtensionOwnership, str] = {
+    ExtensionOwnership.TOOL: "本工具安装",
+    ExtensionOwnership.SYSTEM_OR_USER: "系统/用户预装",
+    ExtensionOwnership.NOT_INSTALLED: "未安装",
+}
+
+
+def list_tweak_preset_choices() -> tuple[TweakPresetChoiceViewModel, ...]:
+    """Return the four TranslucentTB-inspired visual presets."""
+    return TWEAK_PRESET_CHOICES
+
+
+def transparency_mode_from_index(index: int) -> DockTransparencyMode:
+    """Map ``Adw.ComboRow`` index ``0..2`` to :class:`DockTransparencyMode`."""
+    if 0 <= index < len(_TRANSPARENCY_COMBO_MODES):
+        return _TRANSPARENCY_COMBO_MODES[index]
+    return DockTransparencyMode.DEFAULT
+
+
+def build_click_minimize_patch(enabled: bool) -> dict[str, SettingValue]:
+    """Return the Dock ``click-action`` tweak map for click-to-minimize."""
+    action = (
+        DockClickAction.MINIMIZE_OR_PREVIEWS
+        if enabled
+        else DockClickAction.FOCUS_OR_PREVIEWS
+    )
+    return {"dock.click-action": action.value}
+
+
+def build_floating_island_patch(enabled: bool) -> dict[str, SettingValue]:
+    """Return the atomic Dock tweak map for floating-island mode."""
+    if enabled:
+        return {
+            "dock.extend-height": False,
+            "dock.dock-position": DockPosition.BOTTOM.value,
+        }
+    return {
+        "dock.extend-height": True,
+        "dock.dock-position": DockPosition.LEFT.value,
+    }
+
+
+def build_smart_autohide_patch(enabled: bool) -> dict[str, SettingValue]:
+    """Return the atomic Dock tweak map for smart window-dodge autohide."""
+    return {
+        "dock.dock-fixed": not enabled,
+        "dock.autohide": enabled,
+    }
+
+
+def _build_dirty_banner(tweak_state: TweakStateReport) -> DirtyBannerViewModel:
+    """Construct the top dirty-state warning bar view model."""
+    count = len(tweak_state.overrides)
+    active = tweak_state.active_profile_id
+    base_label = active or "未激活方案"
+    if tweak_state.active_profile_locked:
+        tooltip = (
+            f"当前方案「{base_label}」受安全红线锁定保护，不可覆盖；"
+            "请点击「另存为新方案」。"
+        )
+    elif active is None:
+        tooltip = "当前尚未激活任何方案，请点击「另存为新方案」。"
+    else:
+        tooltip = f"将 {count} 项微调合并写入方案「{base_label}」"
+    return DirtyBannerViewModel(
+        visible=tweak_state.is_dirty,
+        override_count=count,
+        headline=f"存在 {count} 项未保存的实时视觉微调（基线：{base_label}）",
+        subtitle=(
+            "实时微调仅保存在独立覆盖层，不会污染原方案；"
+            "您可合入当前解锁方案、另存为新方案或一键还原放弃。"
+        ),
+        can_commit=tweak_state.can_commit_to_active,
+        commit_tooltip=tooltip,
+        can_save_as=tweak_state.is_dirty,
+        can_discard=tweak_state.is_dirty,
+    )
+
+
+def _extract_controls_view(
+    tweak_state: TweakStateReport,
+) -> VisualControlsViewModel:
+    """Normalize live + overridden values into safe GTK slider defaults."""
+    vals = dict(tweak_state.current_values)
+    vals.update(tweak_state.overrides)
+
+    raw_mode = vals.get("dock.transparency-mode")
+    try:
+        mode = (
+            DockTransparencyMode(str(raw_mode))
+            if isinstance(raw_mode, str)
+            else DockTransparencyMode.DEFAULT
+        )
+    except ValueError:
+        mode = DockTransparencyMode.DEFAULT
+    combo_idx = (
+        _TRANSPARENCY_COMBO_MODES.index(mode)
+        if mode in _TRANSPARENCY_COMBO_MODES
+        else 0
+    )
+
+    opacity = _float_or_default(vals.get("dock.background-opacity"), 0.8)
+    p_blur = bool(vals.get("blur.panel-blur") is True)
+    p_sigma = _int_or_default(vals.get("blur.panel-sigma"), 30)
+    p_bright = _float_or_default(vals.get("blur.panel-brightness"), 0.65)
+    d_blur = bool(vals.get("blur.dock-blur") is True)
+    d_sigma = _int_or_default(vals.get("blur.dock-sigma"), 30)
+
+    click_min = (
+        vals.get("dock.click-action")
+        == DockClickAction.MINIMIZE_OR_PREVIEWS.value
+    )
+    island = (
+        vals.get("dock.extend-height") is False
+        and vals.get("dock.dock-position") == DockPosition.BOTTOM.value
+    )
+    smart_hide = (
+        vals.get("dock.dock-fixed") is False
+        and vals.get("dock.autohide") is True
+    )
+    show_cta, notice = _build_blur_notice(tweak_state)
+    return VisualControlsViewModel(
+        transparency_mode=mode,
+        transparency_index=combo_idx,
+        background_opacity=opacity,
+        panel_blur=p_blur,
+        panel_sigma=p_sigma,
+        panel_brightness=p_bright,
+        dock_blur=d_blur,
+        dock_sigma=d_sigma,
+        click_minimize=click_min,
+        floating_island=island,
+        smart_autohide=smart_hide,
+        blur_installed=tweak_state.blur_installed,
+        blur_enabled=tweak_state.blur_enabled,
+        blur_pending=tweak_state.blur_pending,
+        show_install_blur_cta=show_cta,
+        blur_notice=notice,
+    )
+
+
+def _build_blur_notice(tweak_state: TweakStateReport) -> tuple[bool, str]:
+    """Return ``(show_install_cta, notice_text)`` for ``blur-my-shell``."""
+    if tweak_state.blur_pending:
+        return (
+            False,
+            "Blur my Shell 已下载落盘，"
+            "请注销并重新登录桌面会话后即可启用毛玻璃特效。",
+        )
+    if not tweak_state.blur_installed:
+        return (
+            True,
+            "检测到本机尚未安装 Blur my Shell 扩展；顶栏与 Dock 毛玻璃效果"
+            "需在下方托管扩展区一键安装并启用后方可见效。",
+        )
+    if not tweak_state.blur_enabled:
+        return (
+            False,
+            "Blur my Shell 已安装但当前处于停用状态，"
+            "可在下方托管扩展区一键启用。",
+        )
+    return (False, "")
+
+
+def _float_or_default(raw: object, default: float) -> float:
+    """Coerce ``raw`` to ``[0.0, 1.0]`` float or return ``default``."""
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return default
+    return max(0.0, min(1.0, float(raw)))
+
+
+def _int_or_default(raw: object, default: int) -> int:
+    """Coerce ``raw`` to ``[0, 100]`` integer or return ``default``."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return default
+    return max(0, min(100, raw))
+
+
+def _to_extension_row_vm(
+    item: ManagedExtensionDetail,
+) -> ManagedExtensionRowViewModel:
+    """Convert one :class:`ManagedExtensionDetail` to a UI row view model."""
+    slot_badge = _SLOT_LABELS[item.slot]
+    ownership_badge = _OWNERSHIP_LABELS[item.ownership]
+    if item.enabled:
+        status_badge = "已启用"
+    elif item.pending_enable:
+        status_badge = "待重登生效"
+    elif item.installed:
+        status_badge = "已停用"
+    else:
+        status_badge = "未安装"
+
+    can_install = not item.installed and not item.pending_enable
+    can_toggle = item.installed
+    toggle_label = "停用" if item.enabled else "启用"
+    can_clean = (
+        item.installed
+        or item.pending_enable
+        or (item.ownership is ExtensionOwnership.TOOL)
+    )
+    clean_label = (
+        "卸载清除" if item.ownership is ExtensionOwnership.TOOL else "重置停用"
+    )
+    subtitle = f"{item.uuid} · {slot_badge} · 来源：{ownership_badge}"
+    return ManagedExtensionRowViewModel(
+        uuid=item.uuid,
+        display_name=item.display_name,
+        slot=item.slot,
+        slot_badge=slot_badge,
+        ownership=item.ownership,
+        ownership_badge=ownership_badge,
+        status_badge=status_badge,
+        subtitle=subtitle,
+        installed=item.installed,
+        enabled=item.enabled,
+        pending_enable=item.pending_enable,
+        can_install=can_install,
+        can_toggle=can_toggle,
+        toggle_label=toggle_label,
+        can_clean=can_clean,
+        clean_label=clean_label,
+    )
+
+
+def build_tweaker_page_view(
+    service: ThemeCraftService,
+) -> TweakerPageViewModel:
+    """Build the complete pure-Python view state for Tab 4 ('微调与扩展')."""
+    tweak_state = service.get_tweak_state()
+    overview: ExtensionsOverview = service.get_extensions_overview()
+    ext_rows = tuple(_to_extension_row_vm(item) for item in overview.items)
+    pending_count = len(overview.pending_enable)
+    reconcile_sub = (
+        f"当前有 {pending_count} 项新装扩展等待注销重登后启用；"
+        "重登后可点击「同步启用」立即激活。"
+        if pending_count > 0
+        else "所有托管扩展队列已同步就绪。"
+    )
+    return TweakerPageViewModel(
+        dirty_banner=_build_dirty_banner(tweak_state),
+        presets=TWEAK_PRESET_CHOICES,
+        controls=_extract_controls_view(tweak_state),
+        extensions=ext_rows,
+        pending_count=pending_count,
+        reconcile_subtitle=reconcile_sub,
+    )
+
+
+def _format_ext_label(uuid: str) -> str:
+    """Format ``Display Name (uuid)`` for confirmation dialogs."""
+    ext = MANAGED_EXTENSIONS_BY_UUID.get(uuid)
+    return f"{ext.display_name} ({uuid})" if ext is not None else uuid
+
+
+def build_extension_install_confirm_view(
+    plan: ExtensionDeploymentPlan,
+) -> ExtensionInstallConfirmViewModel:
+    """Build mandatory pre-deployment confirmation copy before E.G.O. fetch."""
+    downloads = tuple(_format_ext_label(u) for u in plan.to_download)
+    enables = tuple(_format_ext_label(u) for u in plan.to_enable)
+    disables = tuple(_format_ext_label(u) for u in plan.to_disable)
+    pendings = tuple(_format_ext_label(u) for u in plan.pending_relogin)
+
+    sections: list[str] = [
+        "仅从官方 HTTPS 仓库 extensions.gnome.org 下载白名单扩展，"
+        "并在安装前校验路径安全、无符号链接及 metadata.json UUID 一致性。"
+    ]
+    if downloads:
+        sections.append("• 需下载安装：\n  " + "\n  ".join(downloads))
+    if enables:
+        sections.append("• 已装将启用：\n  " + "\n  ".join(enables))
+    if disables:
+        sections.append("• 切换将自动停用：\n  " + "\n  ".join(disables))
+    if pendings:
+        sections.append("• 待重登生效：\n  " + "\n  ".join(pendings))
+    if plan.relogin_required:
+        sections.append(
+            "Wayland 会话提示：新下载落盘的扩展在当前 Wayland 会话中无法由 "
+            "GNOME Shell 热加载，下载完成后需注销并重新登录桌面方可生效。"
+        )
+    return ExtensionInstallConfirmViewModel(
+        heading="托管扩展部署前声明确认",
+        body="\n\n".join(sections),
+        confirm_label="确认下载并安装" if downloads else "确认执行",
+        to_download=downloads,
+        to_enable=enables,
+        to_disable=disables,
+        pending_relogin=pendings,
+        relogin_required=plan.relogin_required,
+    )
+
+
+def build_extension_clean_confirm_view(
+    row: ManagedExtensionRowViewModel,
+) -> ExtensionCleanConfirmViewModel:
+    """Build ownership-aware confirmation dialog copy for extension clean."""
+    label = _format_ext_label(row.uuid)
+    if row.ownership is ExtensionOwnership.TOOL:
+        return ExtensionCleanConfirmViewModel(
+            uuid=row.uuid,
+            heading=f"确认卸载托管扩展「{row.display_name}」？",
+            body=(
+                f"扩展 {label} 确由 Theme Craft 下载安装"
+                "（已登记在所有权账本）。\n"
+                "确认后将调用 gnome-extensions uninstall 卸载扩展文件、"
+                "重置关联白名单 dconf 配置并从账本移除。"
+            ),
+            confirm_label="确认卸载",
+            destructive=True,
+        )
+    return ExtensionCleanConfirmViewModel(
+        uuid=row.uuid,
+        heading=f"确认停用并重置「{row.display_name}」？",
+        body=(
+            f"扩展 {label} 属于系统预装或您自行安装的扩展，受所有权账本保护，"
+            "Theme Craft 绝不删除其磁盘文件。\n"
+            "确认后将安全降级为：停用该扩展，"
+            "并将其托管白名单 dconf 键还原为默认值。"
+        ),
+        confirm_label="停用并重置配置",
+        destructive=False,
     )

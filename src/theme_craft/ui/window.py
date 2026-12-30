@@ -27,6 +27,9 @@ from theme_craft.ui.pages.my_profiles import (  # noqa: E402
 from theme_craft.ui.pages.theme_store import (  # noqa: E402
     build_theme_store_page,
 )
+from theme_craft.ui.pages.tweaker import (  # noqa: E402
+    build_tweaker_page,
+)
 from theme_craft.ui.presenters import (  # noqa: E402
     inspect_activated_package,
     validate_gui_archive_argument,
@@ -85,6 +88,12 @@ class MainWindow(Adw.ApplicationWindow):
             "import-security",
             "导入与安全",
             "security-high-symbolic",
+        )
+        stack.add_titled_with_icon(
+            build_tweaker_page(service, ctx=self._ctx),
+            "tweaker",
+            "微调与扩展",
+            "applications-graphics-symbolic",
         )
 
         switcher = Adw.ViewSwitcher(

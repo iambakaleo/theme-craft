@@ -19,6 +19,7 @@ from theme_craft.core.constants import (
     MAX_STATE_BYTES,
     NATIVE_PROFILE_ID,
     NATIVE_PROFILE_NAME,
+    deduplicate_extensions_by_slot,
 )
 from theme_craft.core.fs import (
     atomic_write_json,
@@ -99,7 +100,9 @@ def build_native_profile(baseline: NativeBaseline) -> ThemeProfile:
             appearance_from_values(baseline.settings)
         ),
         layout=layout_from_values(baseline.settings),
-        extensions=tuple(sorted(baseline.enabled_managed_extensions)),
+        extensions=deduplicate_extensions_by_slot(
+            baseline.enabled_managed_extensions
+        ),
     )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
@@ -11,15 +12,26 @@ from typing import TypeVar
 from theme_craft.core.constants import (
     APPEARANCE_KEYS,
     EMERGENCY_DISABLE_USER_EXTENSIONS_KEY,
+    MAX_BLUR_SIGMA,
+    MAX_OPACITY,
+    MIN_BLUR_SIGMA,
+    MIN_OPACITY,
 )
 from theme_craft.core.validation import (
     resolve_wallpaper_uri,
     validate_wallpaper_uri,
 )
-from theme_craft.models.enums import ColorScheme, DockPosition, ThemeComponent
+from theme_craft.models.enums import (
+    ColorScheme,
+    DockClickAction,
+    DockPosition,
+    DockTransparencyMode,
+    ThemeComponent,
+)
 from theme_craft.models.profile import ThemeProfile
 from theme_craft.models.settings import (
     AppearanceSettings,
+    BlurSettings,
     DockSettings,
     FontSettings,
     LayoutSettings,
@@ -51,6 +63,7 @@ def profile_values(profile: ThemeProfile) -> dict[str, SettingValue | None]:
         means the profile does not set that key.
     """
     look = profile.appearance
+    blur = look.blur
     dock = profile.layout.dock
     return {
         "interface.gtk-theme": look.gtk_theme,
@@ -72,6 +85,14 @@ def profile_values(profile: ThemeProfile) -> dict[str, SettingValue | None]:
         "dock.extend-height": dock.extend_height,
         "dock.dock-fixed": dock.fixed,
         "dock.autohide": dock.autohide,
+        "dock.click-action": _enum_value(dock.click_action),
+        "dock.transparency-mode": _enum_value(dock.transparency_mode),
+        "dock.background-opacity": dock.background_opacity,
+        "blur.panel-blur": blur.panel_blur,
+        "blur.panel-sigma": blur.panel_sigma,
+        "blur.panel-brightness": blur.panel_brightness,
+        "blur.dock-blur": blur.dock_blur,
+        "blur.dock-sigma": blur.dock_sigma,
     }
 
 
@@ -92,13 +113,38 @@ def _flag(
 
 
 def _number(
-    values: Mapping[str, SettingValue | None], key_id: str
+    values: Mapping[str, SettingValue | None],
+    key_id: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
 ) -> int | None:
-    """Return an integer (but not boolean) value or ``None``."""
+    """Return an in-range integer (but not boolean) value or ``None``."""
     value = values.get(key_id)
     if isinstance(value, bool) or not isinstance(value, int):
         return None
+    if minimum is not None and value < minimum:
+        return None
+    if maximum is not None and value > maximum:
+        return None
     return value
+
+
+def _decimal(
+    values: Mapping[str, SettingValue | None],
+    key_id: str,
+    *,
+    minimum: float = MIN_OPACITY,
+    maximum: float = MAX_OPACITY,
+) -> float | None:
+    """Return an in-range finite float value or ``None``."""
+    value = values.get(key_id)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric) or not minimum <= numeric <= maximum:
+        return None
+    return numeric
 
 
 def _member(enum_type: type[EnumT], value: str | None) -> EnumT | None:
@@ -140,6 +186,23 @@ def appearance_from_values(
             monospace=_text(values, "interface.monospace-font-name"),
             titlebar=_text(values, "wm.titlebar-font"),
         ),
+        blur=BlurSettings(
+            panel_blur=_flag(values, "blur.panel-blur"),
+            panel_sigma=_number(
+                values,
+                "blur.panel-sigma",
+                minimum=MIN_BLUR_SIGMA,
+                maximum=MAX_BLUR_SIGMA,
+            ),
+            panel_brightness=_decimal(values, "blur.panel-brightness"),
+            dock_blur=_flag(values, "blur.dock-blur"),
+            dock_sigma=_number(
+                values,
+                "blur.dock-sigma",
+                minimum=MIN_BLUR_SIGMA,
+                maximum=MAX_BLUR_SIGMA,
+            ),
+        ),
     )
 
 
@@ -160,10 +223,20 @@ def layout_from_values(
             position=_member(
                 DockPosition, _text(values, "dock.dock-position")
             ),
-            icon_size=_number(values, "dock.dash-max-icon-size"),
+            icon_size=_number(
+                values, "dock.dash-max-icon-size", minimum=8, maximum=256
+            ),
             extend_height=_flag(values, "dock.extend-height"),
             fixed=_flag(values, "dock.dock-fixed"),
             autohide=_flag(values, "dock.autohide"),
+            click_action=_member(
+                DockClickAction, _text(values, "dock.click-action")
+            ),
+            transparency_mode=_member(
+                DockTransparencyMode,
+                _text(values, "dock.transparency-mode"),
+            ),
+            background_opacity=_decimal(values, "dock.background-opacity"),
         ),
     )
 

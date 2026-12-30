@@ -150,3 +150,6 @@ class SwitchReport:
     dry_run: bool
     executed_actions: int
     previous_profile_id: str | None
+
+
+SwitchWarning = ValidationIssue

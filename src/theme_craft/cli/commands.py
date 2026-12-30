@@ -15,6 +15,12 @@ from theme_craft.cli.output import (
     format_desktop_report,
     format_desktop_status,
     format_export_report,
+    format_extension_clean,
+    format_extension_install,
+    format_extension_plan,
+    format_extension_reconcile,
+    format_extension_toggle,
+    format_extensions_overview,
     format_import_report,
     format_inspection_report,
     format_profile_list,
@@ -25,6 +31,10 @@ from theme_craft.cli.output import (
     format_store_install,
     format_store_list,
     format_switch_report,
+    format_tweak_apply,
+    format_tweak_commit_or_save,
+    format_tweak_discard,
+    format_tweak_status,
 )
 from theme_craft.core.service import ThemeCraftService
 from theme_craft.errors import ThemeCraftError, ValidationError
@@ -391,3 +401,124 @@ def handle_gui(
         safe_mode=options.safe_mode,
         archive_path=options.archive_path,
     )
+
+
+def handle_tweak(
+    args: argparse.Namespace, service: ThemeCraftService
+) -> CommandOutput:
+    """Execute ``theme-craft tweak`` subcommands."""
+    action = str(args.tweak_action)
+    dry_run = bool(
+        getattr(args, "dry_run", False)
+        or getattr(args, "tweak_dry_run", False)
+    )
+    if action == "status":
+        return format_tweak_status(service.get_tweak_state())
+    if action == "preset":
+        report = service.apply_tweak_preset(args.preset_name, dry_run=dry_run)
+        return format_tweak_apply(report, command="tweak preset")
+    if action == "set":
+        updates = service.parse_tweak_assignments(args.assignments)
+        report = service.apply_tweaks(updates, dry_run=dry_run)
+        return format_tweak_apply(report, command="tweak set")
+    if action == "commit":
+        profile = service.commit_tweaks_to_active()
+        return format_tweak_commit_or_save(profile, mode="commit")
+    if action == "save-as":
+        profile = service.save_tweaks_as_profile(
+            args.profile_id,
+            name=args.name,
+            description=args.description,
+        )
+        return format_tweak_commit_or_save(profile, mode="save-as")
+    discarded = service.discard_tweaks(dry_run=dry_run)
+    return format_tweak_discard(discarded)
+
+
+def _ext_flags(args: argparse.Namespace) -> tuple[bool, bool]:
+    """Extract ``(dry_run, yes)`` flags for ``extensions`` commands."""
+    dry_run = bool(
+        getattr(args, "dry_run", False) or getattr(args, "ext_dry_run", False)
+    )
+    yes = bool(getattr(args, "yes", False) or getattr(args, "ext_yes", False))
+    return dry_run, yes
+
+
+def handle_extensions(
+    args: argparse.Namespace, service: ThemeCraftService
+) -> CommandOutput:
+    """Execute ``theme-craft extensions`` lifecycle commands."""
+    action = str(args.extensions_action)
+    dry_run, _yes = _ext_flags(args)
+
+    if action == "status":
+        return format_extensions_overview(service.get_extensions_overview())
+    if action == "plan":
+        return format_extension_plan(
+            service.plan_profile_extensions(args.profile_id)
+        )
+    if action == "reconcile":
+        return format_extension_reconcile(
+            service.reconcile_pending_extensions()
+        )
+    if action in {"enable", "disable"}:
+        return format_extension_toggle(
+            service.toggle_managed_extension(
+                args.uuid, enabled=(action == "enable"), dry_run=dry_run
+            )
+        )
+    return _handle_extensions_mutation(action, args, service)
+
+
+def _handle_extensions_mutation(
+    action: str,
+    args: argparse.Namespace,
+    service: ThemeCraftService,
+) -> CommandOutput:
+    """Handle ``extensions install`` and ``extensions clean`` commands."""
+    dry_run, yes = _ext_flags(args)
+    if action == "install":
+        plan = service.plan_install_extensions(args.uuids)
+        if not dry_run and not yes and plan.to_download:
+            _confirm_extension_install(plan.to_download)
+        report = service.install_managed_extensions(
+            args.uuids, dry_run=dry_run
+        )
+        return format_extension_install(report)
+
+    preview = service.clean_managed_extension(args.uuid, dry_run=True)
+    if not dry_run and not yes:
+        _confirm_extension_clean(args.uuid, preview.message)
+    if dry_run:
+        return format_extension_clean(preview)
+    cleaned = service.clean_managed_extension(args.uuid, dry_run=False)
+    return format_extension_clean(cleaned)
+
+
+def _confirm_extension_install(to_download: tuple[str, ...]) -> None:
+    """Display pre-deployment notice on TTY before online E.G.O. downloads."""
+    if not sys.stdin.isatty():
+        raise ValidationError(
+            "非交互模式下执行 extensions install 必须显式指定 --yes"
+        )
+    joined = ", ".join(to_download)
+    sys.stderr.write(
+        f"即将从 extensions.gnome.org 下载安装托管扩展：{joined}\n"
+        "提示：Wayland 会话下新装扩展下载落盘后需注销重登方可激活。"
+        "继续？[y/N]: "
+    )
+    sys.stderr.flush()
+    if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+        raise ThemeCraftError("用户已取消扩展在线安装")
+
+
+def _confirm_extension_clean(uuid: str, preview_message: str) -> None:
+    """Prompt on TTY before cleaning ``uuid``."""
+    if not sys.stdin.isatty():
+        raise ValidationError(
+            "非交互模式下执行 extensions clean 必须显式指定 --yes"
+        )
+    sys.stderr.write(f"{preview_message}\n确认清除 '{uuid}'？[y/N]: ")
+    sys.stderr.flush()
+    if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+        raise ThemeCraftError("用户已取消扩展清除操作")
