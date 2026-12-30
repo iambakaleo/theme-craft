@@ -14,6 +14,7 @@ from theme_craft.core.constants import NATIVE_PROFILE_ID  # noqa: E402
 from theme_craft.core.service import ThemeCraftService  # noqa: E402
 from theme_craft.errors import ThemeCraftError  # noqa: E402
 from theme_craft.models import (  # noqa: E402
+    DesktopIntegrationReport,
     ImportInspectionReport,
     NativeBaseline,
     StoreSource,
@@ -27,6 +28,8 @@ from theme_craft.ui.dialogs import (  # noqa: E402
     present_import_preflight_dialog,
 )
 from theme_craft.ui.presenters import (  # noqa: E402
+    build_desktop_integration_view,
+    build_diagnostics_view,
     build_import_security_view,
     build_store_settings_view,
     validate_store_settings_form,
@@ -99,6 +102,33 @@ class _ImportSecurityPageController:
         )
         self._save_settings_btn.add_css_class("suggested-action")
 
+        self._desktop_row = Adw.ActionRow(
+            title="用户态桌面快捷方式与 .utheme.zip 双击关联",
+        )
+        self._desktop_row.set_use_markup(False)
+        self._desktop_install_btn = Gtk.Button(
+            label="一键注册",
+            valign=Gtk.Align.CENTER,
+        )
+        self._desktop_uninstall_btn = Gtk.Button(
+            label="卸载关联",
+            valign=Gtk.Align.CENTER,
+        )
+
+        self._crash_switch = Adw.SwitchRow(
+            title="记录本地脱敏崩溃日志（默认关闭）",
+            subtitle=(
+                "开启后最多保留最近 5 份异常堆栈，"
+                "自动脱敏代理密码与用户主目录路径"
+            ),
+        )
+        self._crash_logs_row = Adw.ActionRow(title="本地崩溃日志文件")
+        self._crash_logs_row.set_use_markup(False)
+        self._clear_logs_btn = Gtk.Button(
+            label="清空崩溃日志",
+            valign=Gtk.Align.CENTER,
+        )
+
         self._assemble()
         if self._ctx is not None:
             self._ctx.register_refresh(self.refresh)
@@ -135,6 +165,7 @@ class _ImportSecurityPageController:
 
         self.page.add(self._build_import_group())
         self.page.add(self._build_store_network_group())
+        self.page.add(self._build_diagnostics_group())
         self.page.add(self._build_red_lines_group(view.red_lines))
         self.page.add(self._build_extensions_group(view.managed_extensions))
 
@@ -178,6 +209,36 @@ class _ImportSecurityPageController:
         group.add(self._catalog_url_row)
         group.add(self._proxy_url_row)
         group.add(self._store_status_row)
+        return group
+
+    def _build_diagnostics_group(self) -> Adw.PreferencesGroup:
+        """Build the desktop integration and opt-in crash log group."""
+        group = Adw.PreferencesGroup(
+            title="诊断与崩溃日志",
+            description=(
+                "纯用户态桌面快捷方式关联与本地脱敏异常日志开关"
+                "（默认关闭零写入，全程无需管理员权限）。"
+            ),
+        )
+        self._desktop_install_btn.connect(
+            "clicked", self._on_desktop_install_clicked
+        )
+        self._desktop_uninstall_btn.connect(
+            "clicked", self._on_desktop_uninstall_clicked
+        )
+        self._desktop_row.add_suffix(self._desktop_install_btn)
+        self._desktop_row.add_suffix(self._desktop_uninstall_btn)
+        group.add(self._desktop_row)
+
+        self._crash_switch.connect(
+            "notify::active", self._on_crash_switch_toggled
+        )
+        self._clear_logs_btn.connect(
+            "clicked", self._on_clear_crash_logs_clicked
+        )
+        self._crash_logs_row.add_suffix(self._clear_logs_btn)
+        group.add(self._crash_switch)
+        group.add(self._crash_logs_row)
         return group
 
     @staticmethod
@@ -240,8 +301,23 @@ class _ImportSecurityPageController:
 
         settings_vm = build_store_settings_view(self._service)
         self._store_status_row.set_subtitle(settings_vm.status_summary)
+        self._refresh_diagnostics_and_desktop()
         is_busy = self._ctx.runner.is_busy if self._ctx is not None else False
         self._sync_sensitivity(is_busy)
+
+    def _refresh_diagnostics_and_desktop(self) -> None:
+        """Refresh desktop integration and crash-log rows from presenters."""
+        desktop_vm = build_desktop_integration_view(self._service)
+        self._desktop_row.set_subtitle(desktop_vm.status_subtitle)
+        self._desktop_install_btn.set_label(desktop_vm.install_label)
+
+        diag_vm = build_diagnostics_view(self._service)
+        self._syncing_settings = True
+        try:
+            self._crash_switch.set_active(diag_vm.crash_logging_enabled)
+        finally:
+            self._syncing_settings = False
+        self._crash_logs_row.set_subtitle(diag_vm.status_subtitle)
 
     def _selected_source_mode(self) -> StoreSource:
         """Map ComboRow selection index to :class:`StoreSource`."""
@@ -411,10 +487,65 @@ class _ImportSecurityPageController:
         """Disable action controls while a background operation runs."""
         self._sync_sensitivity(is_busy)
 
+    def _on_crash_switch_toggled(
+        self, switch_row: Adw.SwitchRow, _pspec: object
+    ) -> None:
+        """Persist ``crash_logging_enabled`` to ``settings.json`` at once."""
+        if self._syncing_settings or self._ctx is None:
+            return
+        enabled = switch_row.get_active()
+        try:
+            self._ctx.service.update_settings(crash_logging_enabled=enabled)
+        except ThemeCraftError as error:
+            self._ctx.show_error(error)
+            self.refresh()
+            return
+        self._ctx.refresh_all()
+        verb = "已开启" if enabled else "已关闭"
+        self._ctx.show_toast(f"{verb}本地脱敏崩溃日志记录")
+
+    def _on_clear_crash_logs_clicked(self, _button: Gtk.Button) -> None:
+        """Delete all retained local crash log files."""
+        if self._ctx is None:
+            return
+        removed = self._ctx.service.clear_crash_logs()
+        self._ctx.refresh_all()
+        self._ctx.show_toast(f"已清空本地脱敏崩溃日志（共清理 {removed} 份）")
+
+    def _on_desktop_install_clicked(self, _button: Gtk.Button) -> None:
+        """Register user-level shortcut, SVG icon and MIME association."""
+        if self._ctx is None:
+            return
+        ctx = self._ctx
+
+        def _work() -> DesktopIntegrationReport:
+            return ctx.service.install_desktop_integration()
+
+        def _done(_report: DesktopIntegrationReport) -> None:
+            ctx.show_toast("已注册用户态桌面快捷方式与 .utheme.zip 双击关联")
+
+        ctx.run_task("正在注册用户态桌面集成", _work, on_done=_done)
+
+    def _on_desktop_uninstall_clicked(self, _button: Gtk.Button) -> None:
+        """Remove user-level shortcut, SVG icon and MIME association."""
+        if self._ctx is None:
+            return
+        ctx = self._ctx
+
+        def _work() -> DesktopIntegrationReport:
+            return ctx.service.uninstall_desktop_integration()
+
+        def _done(_report: DesktopIntegrationReport) -> None:
+            ctx.show_toast("已卸载用户态桌面快捷方式与 .utheme.zip 文件关联")
+
+        ctx.run_task("正在卸载用户态桌面集成", _work, on_done=_done)
+
     def _sync_sensitivity(self, is_busy: bool) -> None:
         """Update sensitivity of buttons according to service availability."""
         has_service = self._ctx is not None and self._service is not None
         allowed = has_service and not is_busy
+        desktop_vm = build_desktop_integration_view(self._service)
+        diag_vm = build_diagnostics_view(self._service)
         self._rollback_switch.set_sensitive(allowed)
         self._baseline_btn.set_sensitive(allowed)
         self._emergency_btn.set_sensitive(allowed)
@@ -424,6 +555,14 @@ class _ImportSecurityPageController:
         self._proxy_url_row.set_sensitive(allowed)
         self._clear_proxy_btn.set_sensitive(allowed)
         self._save_settings_btn.set_sensitive(allowed)
+        self._desktop_install_btn.set_sensitive(
+            allowed and desktop_vm.can_install
+        )
+        self._desktop_uninstall_btn.set_sensitive(
+            allowed and desktop_vm.can_uninstall
+        )
+        self._crash_switch.set_sensitive(allowed)
+        self._clear_logs_btn.set_sensitive(allowed and diag_vm.can_clear)
 
 
 def build_import_security_page(

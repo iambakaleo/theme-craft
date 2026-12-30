@@ -25,6 +25,12 @@ from theme_craft.core.constants import (
     NATIVE_PROFILE_ID,
     SAFETY_RED_LINES,
 )
+from theme_craft.core.crash_log import CrashLogManager
+from theme_craft.core.desktop_integration import (
+    get_desktop_integration_status,
+    install_desktop_integration,
+    uninstall_desktop_integration,
+)
 from theme_craft.core.fs import exclusive_lock
 from theme_craft.core.gtk4_manager import Gtk4Manager
 from theme_craft.core.packager import ThemePackager
@@ -33,6 +39,7 @@ from theme_craft.core.profile_store import ProfileStore
 from theme_craft.core.settings_map import (
     appearance_from_values,
     drop_invalid_wallpaper,
+    emergency_disable_extensions_setting,
     layout_from_values,
 )
 from theme_craft.core.settings_store import SettingsStore
@@ -49,6 +56,11 @@ from theme_craft.errors import (
     BaselineMissingError,
     ManifestError,
     ProfileNotFoundError,
+)
+from theme_craft.models.desktop import (
+    CrashLogEntry,
+    DesktopIntegrationReport,
+    DesktopIntegrationStatus,
 )
 from theme_craft.models.enums import Gtk4Mode, StoreSource
 from theme_craft.models.extension import ExtensionStatus, ManagedExtension
@@ -110,6 +122,7 @@ class ThemeCraftService:
             gtk4=self._gtk4,
         )
         self._settings = SettingsStore(paths)
+        self._crash_logs = CrashLogManager(paths, self._settings)
         self._custom_store_provider = store_provider
 
     @classmethod
@@ -470,14 +483,17 @@ class ThemeCraftService:
         catalog_url: str | None = None,
         proxy_url: str | None = None,
         clear_proxy: bool = False,
+        crash_logging_enabled: bool | None = None,
     ) -> AppSettings:
-        """Validate and persist store source, catalog URL and proxy settings.
+        """Validate and persist store, proxy and crash-log settings.
 
         Args:
             store_source: ``builtin`` or ``remote`` catalog mode.
             catalog_url: Custom remote ``https://`` ``index.json`` URL.
             proxy_url: Optional ``http://`` or ``https://`` proxy URL.
             clear_proxy: Clear the configured proxy URL when ``True``.
+            crash_logging_enabled: Enable or disable local sanitized crash
+                log persistence when not ``None``.
 
         Returns:
             Persisted :class:`AppSettings`.
@@ -488,6 +504,7 @@ class ThemeCraftService:
                 catalog_url=catalog_url,
                 proxy_url=proxy_url,
                 clear_proxy=clear_proxy,
+                crash_logging_enabled=crash_logging_enabled,
             )
 
     def list_store_themes(
@@ -602,3 +619,120 @@ class ThemeCraftService:
             )
         finally:
             self.cleanup_prepared_install(prepared)
+
+    # -- desktop integration, safe-mode fuse and crash logs ------------------
+
+    def get_desktop_integration_status(self) -> DesktopIntegrationStatus:
+        """Return user-level XDG desktop launcher, icon and MIME status."""
+        return get_desktop_integration_status(self._paths)
+
+    def install_desktop_integration(
+        self,
+        *,
+        exec_path: str | Path | None = None,
+        update_databases: bool = True,
+        dry_run: bool = False,
+    ) -> DesktopIntegrationReport:
+        """Install user-level launcher, SVG icon and ``.utheme.zip`` MIME XML.
+
+        Args:
+            exec_path: Optional ``theme-craft`` executable path override.
+            update_databases: Refresh user MIME and desktop databases.
+            dry_run: Preview target files without modifying disk.
+
+        Returns:
+            Structured :class:`DesktopIntegrationReport`.
+        """
+        if dry_run:
+            return install_desktop_integration(
+                self._paths,
+                exec_path=exec_path,
+                update_databases=update_databases,
+                dry_run=True,
+                runner=self._adapter.command_runner,
+            )
+        with exclusive_lock(self._paths.lock_file):
+            return install_desktop_integration(
+                self._paths,
+                exec_path=exec_path,
+                update_databases=update_databases,
+                dry_run=False,
+                runner=self._adapter.command_runner,
+            )
+
+    def uninstall_desktop_integration(
+        self,
+        *,
+        update_databases: bool = True,
+        dry_run: bool = False,
+    ) -> DesktopIntegrationReport:
+        """Remove user-level launcher, SVG icon and ``.utheme.zip`` MIME XML.
+
+        Args:
+            update_databases: Refresh user MIME and desktop databases.
+            dry_run: Preview target files without modifying disk.
+
+        Returns:
+            Structured :class:`DesktopIntegrationReport`.
+        """
+        if dry_run:
+            return uninstall_desktop_integration(
+                self._paths,
+                update_databases=update_databases,
+                dry_run=True,
+                runner=self._adapter.command_runner,
+            )
+        with exclusive_lock(self._paths.lock_file):
+            return uninstall_desktop_integration(
+                self._paths,
+                update_databases=update_databases,
+                dry_run=False,
+                runner=self._adapter.command_runner,
+            )
+
+    def disable_all_user_extensions(self) -> bool:
+        """Emergency-fuse all GNOME Shell user extensions via gsettings.
+
+        Sets ``org.gnome.shell disable-user-extensions`` to ``true`` through
+        the whitelisted system adapter channel.
+
+        Returns:
+            ``True`` once the setting has been written.
+        """
+        key, value = emergency_disable_extensions_setting(disabled=True)
+        with exclusive_lock(self._paths.lock_file):
+            self._adapter.write_setting(key, value)
+        return True
+
+    def list_crash_logs(self) -> tuple[CrashLogEntry, ...]:
+        """Return retained sanitized crash log entries ordered newest-first."""
+        return self._crash_logs.list_logs()
+
+    def clear_crash_logs(self) -> int:
+        """Delete all retained crash log files and return removed count."""
+        return self._crash_logs.clear_logs()
+
+    def record_crash(
+        self,
+        exc: BaseException,
+        *,
+        context: str = "unhandled",
+    ) -> Path | None:
+        """Record a sanitized crash log when ``crash_logging_enabled`` is on.
+
+        Args:
+            exc: Captured exception instance.
+            context: Short tag identifying the failure origin.
+
+        Returns:
+            Log file ``Path`` when written, or ``None`` when disabled.
+        """
+        return self._crash_logs.record_exception(exc, context=context)
+
+    def install_crash_hooks(self) -> None:
+        """Mount ``sys.excepthook`` and ``threading.excepthook`` reversibly."""
+        self._crash_logs.install_hooks()
+
+    def uninstall_crash_hooks(self) -> None:
+        """Restore previous ``sys`` and ``threading`` exception hooks."""
+        self._crash_logs.uninstall_hooks()

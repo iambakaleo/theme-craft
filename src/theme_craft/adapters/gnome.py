@@ -38,6 +38,11 @@ class GnomeSystemAdapter:
         self._runner: CommandRunner = runner or SubprocessRunner()
         self._supported: dict[str, bool] = {}
 
+    @property
+    def command_runner(self) -> CommandRunner:
+        """Return the configured argument-list command runner."""
+        return self._runner
+
     # -- helpers -----------------------------------------------------------
 
     def _run_checked(self, argv: Sequence[str]) -> CommandResult:

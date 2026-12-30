@@ -43,6 +43,11 @@ class CommandRunner(Protocol):
 class SystemAdapter(Protocol):
     """Every interaction Theme Craft has with the desktop session."""
 
+    @property
+    def command_runner(self) -> CommandRunner:
+        """Return the underlying argument-list command runner."""
+        ...
+
     def get_shell_version(self) -> str | None:
         """Return the GNOME Shell version, or ``None`` if unavailable."""
         ...

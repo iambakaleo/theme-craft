@@ -11,7 +11,9 @@ from theme_craft.cli.commands import (
     ServiceFactory,
     handle_apply,
     handle_backup_native,
+    handle_crash_log,
     handle_delete,
+    handle_desktop,
     handle_export,
     handle_gui,
     handle_import,
@@ -47,6 +49,8 @@ _HANDLERS: dict[str, CommandHandler] = {
     "export": handle_export,
     "import": handle_import,
     "store": handle_store,
+    "desktop": handle_desktop,
+    "crash-log": handle_crash_log,
 }
 
 
@@ -131,17 +135,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_export_subparser(subparsers, fmt_parent)
     _add_import_subparser(subparsers, fmt_parent)
     _add_store_subparser(subparsers, fmt_parent)
+    _add_desktop_subparser(subparsers, fmt_parent)
+    _add_crash_log_subparser(subparsers, fmt_parent)
 
     subparsers.add_parser(
         "rollback",
         parents=[fmt_parent],
         help="回滚上一次主题切换",
     )
-    subparsers.add_parser(
-        "gui",
-        parents=[fmt_parent],
-        help="启动 GTK 4 / Libadwaita 图形界面",
-    )
+    _add_gui_subparser(subparsers, fmt_parent)
     return parser
 
 
@@ -375,6 +377,146 @@ def _add_store_subparser(
     )
 
 
+def _add_gui_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    fmt_parent: argparse.ArgumentParser,
+) -> None:
+    """Register the ``gui`` subcommand supporting safe mode and file open."""
+    gui_parser = subparsers.add_parser(
+        "gui",
+        parents=[fmt_parent],
+        help="启动 GTK 4 / Libadwaita 图形界面（支持安全模式与主题包预检）",
+    )
+    gui_parser.add_argument(
+        "--safe-mode",
+        dest="safe_mode",
+        action="store_true",
+        help="直接拉起独立的安全模式急救窗口（跳过商店与代理初始化）",
+    )
+    gui_parser.add_argument(
+        "archive_path",
+        nargs="?",
+        default=None,
+        metavar="[archive_path]",
+        help="启动后自动执行只读安全预检的 .utheme.zip 归档包路径",
+    )
+
+
+def _add_desktop_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    fmt_parent: argparse.ArgumentParser,
+) -> None:
+    """Register ``desktop status|install|uninstall`` user-level commands."""
+    nested_fmt = _build_format_parent("nested_output_format")
+    desktop_parser = subparsers.add_parser(
+        "desktop",
+        parents=[fmt_parent],
+        help="管理纯用户态桌面快捷方式、图标与 .utheme.zip 双击文件关联",
+    )
+    desktop_parser.add_argument(
+        "--dry-run",
+        dest="desktop_dry_run",
+        action="store_true",
+        help="仅预演目标路径，不写入或删除任何文件",
+    )
+    desktop_parser.add_argument(
+        "--no-update-db",
+        dest="desktop_no_update_db",
+        action="store_true",
+        help="跳过刷新 update-mime-database 与 update-desktop-database",
+    )
+    desktop_sub = desktop_parser.add_subparsers(
+        dest="desktop_action",
+        required=True,
+        metavar="<action>",
+    )
+
+    desktop_sub.add_parser(
+        "status",
+        parents=[nested_fmt],
+        help="查看当前 XDG_DATA_HOME 下的桌面快捷方式与 MIME 关联状态",
+    )
+
+    install_parser = desktop_sub.add_parser(
+        "install",
+        parents=[nested_fmt],
+        help="在 XDG_DATA_HOME 注册桌面图标、启动器与 .utheme.zip 双击关联",
+    )
+    install_parser.add_argument(
+        "--exec-path",
+        dest="exec_path",
+        default=None,
+        metavar="PATH",
+        help="覆写写入 .desktop 文件的 theme-craft 可执行文件路径",
+    )
+    install_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预演待写入的文件路径，不修改磁盘或数据库",
+    )
+    install_parser.add_argument(
+        "--no-update-db",
+        dest="no_update_db",
+        action="store_true",
+        help="写入文件后跳过刷新 MIME 与桌面应用程序缓存库",
+    )
+
+    uninstall_parser = desktop_sub.add_parser(
+        "uninstall",
+        parents=[nested_fmt],
+        help="从 XDG_DATA_HOME 卸载桌面图标、启动器与 .utheme.zip 关联",
+    )
+    uninstall_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预演待清理的文件路径，不修改磁盘或数据库",
+    )
+    uninstall_parser.add_argument(
+        "--no-update-db",
+        dest="no_update_db",
+        action="store_true",
+        help="卸载文件后跳过刷新 MIME 与桌面应用程序缓存库",
+    )
+
+
+def _add_crash_log_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    fmt_parent: argparse.ArgumentParser,
+) -> None:
+    """Register ``crash-log status|enable|disable|clear`` commands."""
+    nested_fmt = _build_format_parent("nested_output_format")
+    crash_parser = subparsers.add_parser(
+        "crash-log",
+        parents=[fmt_parent],
+        help="查看、开启、关闭或清空本地脱敏崩溃日志",
+    )
+    crash_sub = crash_parser.add_subparsers(
+        dest="crash_log_action",
+        required=True,
+        metavar="<action>",
+    )
+    crash_sub.add_parser(
+        "status",
+        parents=[nested_fmt],
+        help="查看当前脱敏崩溃日志开关状态与已保留日志文件列表",
+    )
+    crash_sub.add_parser(
+        "enable",
+        parents=[nested_fmt],
+        help="开启本地脱敏崩溃日志记录（最多保留最近 5 份）",
+    )
+    crash_sub.add_parser(
+        "disable",
+        parents=[nested_fmt],
+        help="关闭本地脱敏崩溃日志记录（默认关闭，零磁盘写入）",
+    )
+    crash_sub.add_parser(
+        "clear",
+        parents=[nested_fmt],
+        help="彻底清空所有已记录的本地崩溃日志文件",
+    )
+
+
 def _resolve_format(args: argparse.Namespace) -> OutputFormat:
     """Pick the active output format from top-level or subcommand flags."""
     raw = (
@@ -413,7 +555,7 @@ def main(
     command = str(args.command)
     try:
         if command == "gui":
-            return handle_gui(service_factory)
+            return handle_gui(args, service_factory)
         service = service_factory()
         output = _HANDLERS[command](args, service)
     except ThemeCraftError as error:

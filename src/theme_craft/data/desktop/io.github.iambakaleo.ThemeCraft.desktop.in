@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Theme Craft
+Name[zh_CN]=Theme Craft 主题工坊
+Comment=Safe, transactional desktop theme switcher for Ubuntu (GNOME)
+Comment[zh_CN]=面向 Ubuntu (GNOME) 的安全事务式桌面主题切换工具
+Exec=@EXEC@ gui %f
+Icon=io.github.iambakaleo.ThemeCraft
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+MimeType=application/x-theme-craft-package;
+Keywords=theme;appearance;gtk4;gnome;wallpaper;icons;utheme;
+Keywords[zh_CN]=主题;外观;壁纸;图标;桌面;安全模式;
+StartupNotify=true
+StartupWMClass=io.github.iambakaleo.ThemeCraft
+Actions=safe-mode;
+
+[Desktop Action safe-mode]
+Name=安全模式启动
+Name[en]=Launch in Safe Mode
+Exec=@EXEC@ gui --safe-mode

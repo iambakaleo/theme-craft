@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from theme_craft.adapters.base import CommandResult
+from theme_craft.adapters.base import CommandResult, CommandRunner
 from theme_craft.core.constants import (
     ensure_archive_path_allowed,
     ensure_key_allowed,
@@ -174,7 +174,13 @@ class FakeSystemAdapter:
         self.read_calls: list[AdapterCall] = []
         self.write_calls: list[AdapterCall] = []
         self.all_calls: list[AdapterCall] = []
+        self.runner = FakeCommandRunner()
         self._faults: list[_FaultRule] = []
+
+    @property
+    def command_runner(self) -> CommandRunner:
+        """Return the in-memory command runner used in isolated tests."""
+        return self.runner
 
     def inject_failure(
         self,

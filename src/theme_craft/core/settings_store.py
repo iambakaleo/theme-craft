@@ -31,7 +31,13 @@ _MAX_URL_LENGTH = 1024
 _MIN_VISIBLE_CHAR = 33
 _ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _ALLOWED_SETTINGS_FIELDS: frozenset[str] = frozenset(
-    {"schema_version", "store_source", "catalog_url", "proxy_url"}
+    {
+        "schema_version",
+        "store_source",
+        "catalog_url",
+        "proxy_url",
+        "crash_logging_enabled",
+    }
 )
 
 
@@ -170,6 +176,10 @@ def validate_app_settings(settings: AppSettings) -> AppSettings:
         raise ValidationError(
             f"不支持的 settings.json schema_version：{settings.schema_version}"
         )
+    if not isinstance(settings.crash_logging_enabled, bool):
+        raise ValidationError(
+            "settings.json 的 crash_logging_enabled 必须是布尔值"
+        )
     source = parse_store_source(settings.store_source)
     catalog_url = validate_https_url(
         settings.catalog_url,
@@ -182,6 +192,7 @@ def validate_app_settings(settings: AppSettings) -> AppSettings:
         store_source=source,
         catalog_url=catalog_url,
         proxy_url=proxy_url,
+        crash_logging_enabled=settings.crash_logging_enabled,
     )
 
 
@@ -210,6 +221,7 @@ def parse_settings_dict(data: object) -> AppSettings:
     raw_source = data.get("store_source", StoreSource.BUILTIN.value)
     raw_catalog = data.get("catalog_url", "")
     raw_proxy = data.get("proxy_url", "")
+    raw_crash = data.get("crash_logging_enabled", False)
     if not (
         isinstance(raw_source, str)
         and isinstance(raw_catalog, str)
@@ -219,12 +231,17 @@ def parse_settings_dict(data: object) -> AppSettings:
             "settings.json 的 store_source、catalog_url 与 "
             "proxy_url 必须是字符串"
         )
+    if not isinstance(raw_crash, bool):
+        raise ValidationError(
+            "settings.json 的 crash_logging_enabled 必须是布尔值"
+        )
     return validate_app_settings(
         AppSettings(
             schema_version=raw_version,
             store_source=parse_store_source(raw_source),
             catalog_url=raw_catalog,
             proxy_url=raw_proxy,
+            crash_logging_enabled=raw_crash,
         )
     )
 
@@ -243,6 +260,7 @@ def serialize_settings(settings: AppSettings) -> dict[str, object]:
         "store_source": settings.store_source.value,
         "catalog_url": settings.catalog_url,
         "proxy_url": settings.proxy_url,
+        "crash_logging_enabled": settings.crash_logging_enabled,
     }
 
 
@@ -305,14 +323,17 @@ class SettingsStore:
         catalog_url: str | None = None,
         proxy_url: str | None = None,
         clear_proxy: bool = False,
+        crash_logging_enabled: bool | None = None,
     ) -> AppSettings:
-        """Partially update persisted store settings atomically.
+        """Partially update persisted store and diagnostic settings atomically.
 
         Args:
             store_source: New ``builtin`` or ``remote`` source mode.
             catalog_url: New remote ``https://`` catalog URL.
             proxy_url: New ``http://`` or ``https://`` proxy URL.
             clear_proxy: Reset ``proxy_url`` to ``""`` when ``True``.
+            crash_logging_enabled: Enable or disable local sanitized crash
+                logs when not ``None``.
 
         Returns:
             Updated and persisted :class:`AppSettings`.
@@ -331,17 +352,34 @@ class SettingsStore:
         next_catalog = (
             current.catalog_url if catalog_url is None else catalog_url
         )
-        if clear_proxy:
-            next_proxy = ""
-        elif proxy_url is not None:
-            next_proxy = proxy_url
-        else:
-            next_proxy = current.proxy_url
+        next_proxy = _resolve_next_proxy(
+            current.proxy_url, proxy_url=proxy_url, clear_proxy=clear_proxy
+        )
+        next_crash = (
+            current.crash_logging_enabled
+            if crash_logging_enabled is None
+            else crash_logging_enabled
+        )
         return self.save(
             AppSettings(
                 schema_version=SETTINGS_SCHEMA_VERSION,
                 store_source=next_source,
                 catalog_url=next_catalog,
                 proxy_url=next_proxy,
+                crash_logging_enabled=next_crash,
             )
         )
+
+
+def _resolve_next_proxy(
+    current_proxy: str,
+    *,
+    proxy_url: str | None,
+    clear_proxy: bool,
+) -> str:
+    """Resolve the next proxy URL from update arguments."""
+    if clear_proxy:
+        return ""
+    if proxy_url is not None:
+        return proxy_url
+    return current_proxy

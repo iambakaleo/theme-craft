@@ -39,6 +39,14 @@ WALLPAPERS_DIR_NAME = "wallpapers"
 PACKAGE_EXTENSION = ".utheme.zip"
 SETTINGS_FILE_NAME = "settings.json"
 CATALOG_INDEX_FILE_NAME = "index.json"
+LOGS_DIR_NAME = "logs"
+
+DESKTOP_APP_ID = "io.github.iambakaleo.ThemeCraft"
+DESKTOP_FILE_NAME = f"{DESKTOP_APP_ID}.desktop"
+DESKTOP_TEMPLATE_NAME = f"{DESKTOP_APP_ID}.desktop.in"
+DESKTOP_ICON_FILE_NAME = f"{DESKTOP_APP_ID}.svg"
+MIME_TYPE_NAME = "application/x-theme-craft-package"
+MIME_PACKAGE_FILE_NAME = "theme-craft-mime.xml"
 
 NATIVE_PROFILE_ID = "ubuntu-native"
 NATIVE_PROFILE_NAME = "Ubuntu 原生"
@@ -65,6 +73,8 @@ STORE_STREAM_CHUNK_SIZE = 64 * 1024
 STORE_TIMEOUT_SECONDS = 15.0
 MAX_ARCHIVE_COMPRESSION_RATIO = 100.0
 COMMAND_TIMEOUT_SECONDS = 10.0
+MAX_CRASH_LOG_FILES = 5
+MAX_CRASH_LOG_BYTES = 32 * 1024
 
 # ---------------------------------------------------------------------------
 # Appearance key whitelist
@@ -73,6 +83,7 @@ COMMAND_TIMEOUT_SECONDS = 10.0
 _INTERFACE = "org.gnome.desktop.interface"
 _BACKGROUND = "org.gnome.desktop.background"
 _WM_PREFERENCES = "org.gnome.desktop.wm.preferences"
+_SHELL = "org.gnome.shell"
 USER_THEME_DCONF_DIR = "/org/gnome/shell/extensions/user-theme/"
 DOCK_DCONF_DIR = "/org/gnome/shell/extensions/dash-to-dock/"
 
@@ -202,6 +213,25 @@ APPEARANCE_KEYS_BY_ID: dict[str, SettingKey] = {
     key.key_id: key for key in APPEARANCE_KEYS
 }
 
+# Controlled safe-mode emergency fuse key (never allowed in manifest.json).
+EMERGENCY_DISABLE_USER_EXTENSIONS_KEY: SettingKey = _gsettings_key(
+    "shell.disable-user-extensions",
+    _C.EXTENSIONS,
+    _SHELL,
+    "disable-user-extensions",
+    ValueType.BOOLEAN,
+)
+
+EMERGENCY_KEYS: tuple[SettingKey, ...] = (
+    EMERGENCY_DISABLE_USER_EXTENSIONS_KEY,
+)
+
+ALLOWED_KEYS: tuple[SettingKey, ...] = APPEARANCE_KEYS + EMERGENCY_KEYS
+
+ALLOWED_KEYS_BY_ID: dict[str, SettingKey] = {
+    key.key_id: key for key in ALLOWED_KEYS
+}
+
 # dconf directories that contain only appearance data and may be archived
 # with ``dconf dump``. ``/org/gnome/desktop/interface/`` is deliberately
 # absent because it mixes appearance with scaling keys.
@@ -312,7 +342,7 @@ def ensure_key_allowed(key: SettingKey) -> None:
     Raises:
         SafetyViolationError: If the key is not allowed.
     """
-    if APPEARANCE_KEYS_BY_ID.get(key.key_id) != key:
+    if ALLOWED_KEYS_BY_ID.get(key.key_id) != key:
         raise SafetyViolationError(f"键不在外观白名单中：{key.dconf_path}")
     if key.key in FORBIDDEN_KEYS:
         raise SafetyViolationError(f"禁止触碰的键：{key.dconf_path}")

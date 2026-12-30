@@ -1,5 +1,10 @@
 """Strongly typed data models (dataclasses + enums) for Theme Craft."""
 
+from theme_craft.models.desktop import (
+    CrashLogEntry,
+    DesktopIntegrationReport,
+    DesktopIntegrationStatus,
+)
 from theme_craft.models.enums import (
     ActionKind,
     ColorScheme,
@@ -59,7 +64,10 @@ __all__ = [
     "AppState",
     "AppearanceSettings",
     "ColorScheme",
+    "CrashLogEntry",
     "DeleteReport",
+    "DesktopIntegrationReport",
+    "DesktopIntegrationStatus",
     "DockPosition",
     "DockSettings",
     "ExportReport",

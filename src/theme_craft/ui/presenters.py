@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from theme_craft.core.constants import (
     LOCKED_PROFILE_IDS,
     MANAGED_EXTENSIONS,
+    NATIVE_PROFILE_ID,
     PACKAGE_EXTENSION,
     PROFILE_ID_PATTERN,
 )
@@ -56,6 +58,7 @@ from theme_craft.errors import (
 from theme_craft.models import (
     ALL_COMPONENTS,
     AppSettings,
+    DesktopIntegrationStatus,
     ImportInspectionReport,
     ProfileSummary,
     StoreSource,
@@ -382,6 +385,114 @@ class ImportTargetRequest:
 
     target_id: str
     overwrite: bool
+
+
+@dataclass(frozen=True, slots=True)
+class GuiLaunchOptions:
+    """Validated command-line options for ``theme-craft gui``.
+
+    Attributes:
+        safe_mode: Launch the minimal Safe Mode emergency window directly.
+        archive_path: Validated local ``.utheme.zip`` path for preflight open.
+    """
+
+    safe_mode: bool = False
+    archive_path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticsViewModel:
+    """View state for the 'Diagnostics & Crash Logs' section in Tab 3.
+
+    Attributes:
+        crash_logging_enabled: Whether opt-in sanitized crash logs are active.
+        log_count: Number of retained crash log files currently on disk.
+        logs_dir: Filesystem path of the crash logs directory.
+        status_subtitle: Localized summary of log count and storage location.
+        can_clear: Whether the 'Clear Crash Logs' button should be enabled.
+    """
+
+    crash_logging_enabled: bool
+    log_count: int
+    logs_dir: str
+    status_subtitle: str
+    can_clear: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopIntegrationViewModel:
+    """View state for user-level desktop shortcut & MIME association in Tab 3.
+
+    Attributes:
+        is_installed: Whether launcher, SVG icon and MIME XML are all present.
+        has_any_file: Whether any of the three integration files is present.
+        status_badge: Status badge (``已注册``, ``部分注册`` or ``未注册``).
+        status_subtitle: Localized summary of shortcut & ``.utheme.zip`` state.
+        install_label: Button label (``重新注册`` or ``一键注册``).
+        can_install: Whether the register button is enabled.
+        can_uninstall: Whether the unregister button is enabled.
+    """
+
+    is_installed: bool
+    has_any_file: bool
+    status_badge: str
+    status_subtitle: str
+    install_label: str
+    can_install: bool
+    can_uninstall: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SafeModeActionViewModel:
+    """Metadata for one emergency recovery action in ``SafeModeWindow``.
+
+    Attributes:
+        action_id: Stable identifier (``rollback``, ``restore-native``,
+            ``disable-extensions``, ``continue-normal``).
+        title: Primary action headline.
+        subtitle: Explanation of what the emergency action changes.
+        button_label: Action button label.
+        enabled: Whether the button can currently be clicked.
+        destructive: Whether to apply Libadwaita destructive button styling.
+        requires_confirm: Whether clicking opens a confirmation dialog first.
+        confirm_heading: Confirmation dialog title when ``requires_confirm``.
+        confirm_body: Confirmation dialog explanation text.
+    """
+
+    action_id: str
+    title: str
+    subtitle: str
+    button_label: str
+    enabled: bool = True
+    destructive: bool = False
+    requires_confirm: bool = False
+    confirm_heading: str = ""
+    confirm_body: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SafeModeViewModel:
+    """Complete pure-Python view state for the Safe Mode emergency window.
+
+    Attributes:
+        title: Window title.
+        headline: Status banner headline.
+        description: Guidance paragraph explaining safe mode isolation.
+        active_profile_id: Currently active profile id, if any.
+        snapshot_available: Whether a rollback snapshot is ready.
+        has_baseline: Whether ``ubuntu-native`` baseline is captured.
+        actions: Ordered four emergency actions.
+        diagnostics: Crash log status and clear button state.
+    """
+
+    title: str
+    headline: str
+    description: str
+    active_profile_id: str | None
+    snapshot_available: bool
+    has_baseline: bool
+    actions: tuple[SafeModeActionViewModel, ...]
+    diagnostics: DiagnosticsViewModel
 
 
 COMPONENT_CHOICES: tuple[ComponentChoiceViewModel, ...] = (
@@ -1543,3 +1654,256 @@ def _raise_preflight_blocker(report: ImportInspectionReport) -> None:
     if "locked-profile" in codes:
         raise ProfileLockedError(details or "目标方案已锁定")
     raise PackageError(details or "归档包未通过校验")
+
+
+def validate_gui_archive_argument(raw_path: str | Path) -> Path:
+    """Validate a file-association ``.utheme.zip`` path passed to the GUI.
+
+    Args:
+        raw_path: Raw file path string or :class:`Path` from CLI or ``%f``.
+
+    Returns:
+        Resolved absolute path to an existing regular ``.utheme.zip`` file.
+
+    Raises:
+        ValidationError: If the path is blank, contains control characters,
+            does not exist, is not a regular file or lacks ``.utheme.zip``.
+    """
+    text = str(raw_path).strip()
+    if not text or "\x00" in text:
+        raise ValidationError("待打开的主题归档包路径不能为空。")
+    candidate = Path(text).expanduser()
+    if not candidate.name.lower().endswith(PACKAGE_EXTENSION):
+        raise ValidationError(
+            f"仅支持打开 {PACKAGE_EXTENSION} 主题归档包：{candidate.name}"
+        )
+    if not candidate.exists():
+        raise ValidationError(f"未找到指定的主题归档包文件：{candidate}")
+    if not candidate.is_file():
+        raise ValidationError(f"主题归档包路径不是普通文件：{candidate}")
+    return candidate.resolve()
+
+
+def resolve_gui_launch_options(
+    *,
+    safe_mode: bool = False,
+    archive_path: str | Path | None = None,
+) -> GuiLaunchOptions:
+    """Validate ``theme-craft gui [--safe-mode] [archive_path]`` options.
+
+    Args:
+        safe_mode: Whether ``--safe-mode`` was passed.
+        archive_path: Optional positional ``.utheme.zip`` archive path.
+
+    Returns:
+        Validated :class:`GuiLaunchOptions`.
+
+    Raises:
+        ValidationError: If ``--safe-mode`` is combined with ``archive_path``
+            or ``archive_path`` fails validation.
+    """
+    if safe_mode and archive_path is not None:
+        raise ValidationError(
+            "安全模式（--safe-mode）下不支持直接打开主题归档包，"
+            "请先进入正常模式后再打开。"
+        )
+    validated = (
+        validate_gui_archive_argument(archive_path)
+        if archive_path is not None
+        else None
+    )
+    return GuiLaunchOptions(safe_mode=bool(safe_mode), archive_path=validated)
+
+
+def inspect_activated_package(
+    service: ThemeCraftService,
+    raw_path: str | Path,
+) -> ImportInspectionReport:
+    """Validate an activated ``.utheme.zip`` file and run read-only preflight.
+
+    Never imports or extracts the package silently; callers must present the
+    resulting :class:`ImportInspectionReport` in the preflight dialog for
+    explicit user confirmation.
+
+    Args:
+        service: Active :class:`ThemeCraftService` facade.
+        raw_path: Candidate file path from CLI or desktop double-click.
+
+    Returns:
+        Read-only :class:`ImportInspectionReport`.
+    """
+    checked_path = validate_gui_archive_argument(raw_path)
+    return service.inspect_package(checked_path)
+
+
+def build_diagnostics_view(
+    service: ThemeCraftService | None = None,
+) -> DiagnosticsViewModel:
+    """Build view state for opt-in crash log settings and log list summary.
+
+    Args:
+        service: Optional facade providing settings and crash log metadata.
+
+    Returns:
+        :class:`DiagnosticsViewModel`.
+    """
+    if service is None:
+        return DiagnosticsViewModel(
+            crash_logging_enabled=False,
+            log_count=0,
+            logs_dir="（未初始化）",
+            status_subtitle="当前共 0 份脱敏日志",
+            can_clear=False,
+        )
+    enabled = service.get_settings().crash_logging_enabled
+    logs = service.list_crash_logs()
+    count = len(logs)
+    logs_dir = str(service.paths.logs_dir)
+    state_label = "已开启记录" if enabled else "默认关闭（零写入）"
+    subtitle = f"{state_label} · 当前共 {count} 份日志 · 目录：{logs_dir}"
+    return DiagnosticsViewModel(
+        crash_logging_enabled=enabled,
+        log_count=count,
+        logs_dir=logs_dir,
+        status_subtitle=subtitle,
+        can_clear=count > 0,
+    )
+
+
+def _desktop_status_copy(
+    status: DesktopIntegrationStatus,
+) -> tuple[str, str]:
+    """Build ``(badge, subtitle)`` copy from ``DesktopIntegrationStatus``."""
+    base = str(status.xdg_data_home)
+    if status.is_installed:
+        return (
+            "已注册",
+            f"已注册应用快捷方式与 .utheme.zip 双击预检关联（目录：{base}）",
+        )
+    if status.has_any_file:
+        return (
+            "部分注册",
+            f"检测到部分桌面集成文件缺失，可点击重新注册修复（目录：{base}）",
+        )
+    return (
+        "未注册",
+        f"尚未注册用户态桌面快捷方式与 .utheme.zip 双击关联（目录：{base}）",
+    )
+
+
+def build_desktop_integration_view(
+    service: ThemeCraftService | None = None,
+) -> DesktopIntegrationViewModel:
+    """Build view state for user-level XDG desktop integration in Tab 3.
+
+    Args:
+        service: Optional facade providing desktop integration status.
+
+    Returns:
+        :class:`DesktopIntegrationViewModel`.
+    """
+    if service is None:
+        return DesktopIntegrationViewModel(
+            is_installed=False,
+            has_any_file=False,
+            status_badge="未注册",
+            status_subtitle="尚未连接桌面服务",
+            install_label="一键注册",
+            can_install=False,
+            can_uninstall=False,
+        )
+    status = service.get_desktop_integration_status()
+    badge, subtitle = _desktop_status_copy(status)
+    return DesktopIntegrationViewModel(
+        is_installed=status.is_installed,
+        has_any_file=status.has_any_file,
+        status_badge=badge,
+        status_subtitle=subtitle,
+        install_label="重新注册" if status.is_installed else "一键注册",
+        can_install=True,
+        can_uninstall=status.has_any_file,
+    )
+
+
+def build_safe_mode_view(
+    service: ThemeCraftService,
+) -> SafeModeViewModel:
+    """Build pure-Python view state for the Safe Mode emergency window.
+
+    Skips store catalog and HTTP proxy inspection so recovery remains fast
+    and offline even if store configuration or desktop extensions misbehave.
+
+    Args:
+        service: Active :class:`ThemeCraftService` facade.
+
+    Returns:
+        :class:`SafeModeViewModel` containing the four emergency actions.
+    """
+    status = service.get_status()
+    has_baseline = service.has_native_baseline()
+    snapshot_ok = status.snapshot_available
+    rollback_sub = (
+        "立即撤销最近一次主题切换，还原切换前的外观与托管扩展状态"
+        if snapshot_ok
+        else "当前暂无可用的切换前快照（可直接恢复 Ubuntu 原生基线）"
+    )
+    native_sub = (
+        f"一键切回锁定的 {NATIVE_PROFILE_ID} 原生方案，还原外观与受管 GTK4"
+        if has_baseline
+        else "尚未检测到原生桌面基线备份，请先进入主界面捕获基线"
+    )
+    actions = (
+        SafeModeActionViewModel(
+            action_id="rollback",
+            title="回滚到切换前快照",
+            subtitle=rollback_sub,
+            button_label="立即回滚",
+            enabled=snapshot_ok,
+        ),
+        SafeModeActionViewModel(
+            action_id="restore-native",
+            title="恢复 Ubuntu 原生基线",
+            subtitle=native_sub,
+            button_label="恢复原生",
+            enabled=has_baseline,
+        ),
+        SafeModeActionViewModel(
+            action_id="disable-extensions",
+            title="紧急熔断全部用户扩展",
+            subtitle=(
+                "将 org.gnome.shell disable-user-extensions 设为 true，"
+                "立即停用所有第三方 GNOME 用户扩展以解除壳层冲突"
+            ),
+            button_label="紧急熔断",
+            enabled=True,
+            destructive=True,
+            requires_confirm=True,
+            confirm_heading="确认紧急熔断全部用户扩展？",
+            confirm_body=(
+                "该操作将暂时关闭当前账号下的全部 GNOME 用户扩展"
+                "（disable-user-extensions = true），直至您在 GNOME「扩展」"
+                "应用中手动重新开启总开关。确定立即熔断吗？"
+            ),
+        ),
+        SafeModeActionViewModel(
+            action_id="continue-normal",
+            title="以正常模式继续进入主界面",
+            subtitle="关闭安全模式急救台，加载完整的三页主题管理与商店界面",
+            button_label="进入主界面",
+            enabled=True,
+        ),
+    )
+    active_label = status.active_profile_id or "未设置"
+    return SafeModeViewModel(
+        title="Theme Craft 安全模式",
+        headline="安全模式急救台（已跳过商店与网络初始化）",
+        description=(
+            f"当前激活方案：{active_label}。如果桌面主题或扩展出现显示异常，"
+            "请按需执行以下本地急救操作："
+        ),
+        active_profile_id=status.active_profile_id,
+        snapshot_available=snapshot_ok,
+        has_baseline=has_baseline,
+        actions=actions,
+        diagnostics=build_diagnostics_view(service),
+    )

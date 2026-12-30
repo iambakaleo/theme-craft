@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -10,7 +12,12 @@ from gi.repository import Adw  # noqa: E402
 
 from theme_craft.core.service import ThemeCraftService  # noqa: E402
 from theme_craft.core.store_api import ThemeStoreProvider  # noqa: E402
+from theme_craft.errors import ThemeCraftError  # noqa: E402
+from theme_craft.models import ImportInspectionReport  # noqa: E402
 from theme_craft.ui.context import UiContext  # noqa: E402
+from theme_craft.ui.dialogs import (  # noqa: E402
+    present_import_preflight_dialog,
+)
 from theme_craft.ui.pages.import_security import (  # noqa: E402
     build_import_security_page,
 )
@@ -19,6 +26,10 @@ from theme_craft.ui.pages.my_profiles import (  # noqa: E402
 )
 from theme_craft.ui.pages.theme_store import (  # noqa: E402
     build_theme_store_page,
+)
+from theme_craft.ui.presenters import (  # noqa: E402
+    inspect_activated_package,
+    validate_gui_archive_argument,
 )
 
 
@@ -94,6 +105,33 @@ class MainWindow(Adw.ApplicationWindow):
     def ui_context(self) -> UiContext:
         """Shared coordination context used by child pages."""
         return self._ctx
+
+    def open_package_for_preflight(self, raw_path: str | Path) -> None:
+        """Validate ``raw_path`` and present the read-only preflight dialog.
+
+        Never performs silent extraction or installation; the user must
+        confirm explicitly inside the preflight report dialog.
+
+        Args:
+            raw_path: Candidate ``.utheme.zip`` file path from CLI or ``%f``.
+        """
+        try:
+            checked_path = validate_gui_archive_argument(raw_path)
+        except ThemeCraftError as error:
+            self._ctx.show_error(error)
+            return
+
+        def _work() -> ImportInspectionReport:
+            return inspect_activated_package(self._ctx.service, checked_path)
+
+        def _done(report: ImportInspectionReport) -> None:
+            present_import_preflight_dialog(self._ctx, report)
+
+        self._ctx.run_task(
+            f"正在安全预检「{checked_path.name}」",
+            _work,
+            on_done=_done,
+        )
 
     def _on_busy_changed(self, is_busy: bool, label: str) -> None:
         """Reveal or hide the top progress banner during background tasks."""
