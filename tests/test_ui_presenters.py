@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from conftest import make_sample_profile
+from fakes import FakeSystemAdapter
 from theme_craft.core.constants import NATIVE_PROFILE_ID
 from theme_craft.core.paths import AppPaths
 from theme_craft.core.profile_store import ProfileStore
@@ -44,23 +47,33 @@ from theme_craft.errors import (
 )
 from theme_craft.models import (
     ALL_COMPONENTS,
+    DockTransparencyMode,
+    ExtensionOwnership,
     ImportInspectionReport,
     StoreSource,
     ThemeComponent,
     ValidationIssue,
 )
+from theme_craft.models.settings import SettingValue
 from theme_craft.ui.presenters import (
+    DebouncedBatcher,
     ProfileRowViewModel,
+    build_click_minimize_patch,
     build_desktop_integration_view,
     build_diagnostics_view,
+    build_extension_clean_confirm_view,
+    build_extension_install_confirm_view,
+    build_floating_island_patch,
     build_import_preflight_view,
     build_import_security_view,
     build_my_profiles_view,
     build_profile_rows,
     build_safe_mode_view,
+    build_smart_autohide_patch,
     build_store_settings_view,
     build_store_view,
     build_switch_options,
+    build_tweaker_page_view,
     default_export_filename,
     ensure_profile_deletable,
     format_byte_size,
@@ -68,9 +81,11 @@ from theme_craft.ui.presenters import (
     format_error_feedback,
     inspect_activated_package,
     list_component_choices,
+    list_tweak_preset_choices,
     prepare_delete_profile,
     resolve_gui_launch_options,
     summarize_selected_components,
+    transparency_mode_from_index,
     validate_gui_archive_argument,
     validate_import_target_form,
     validate_save_profile_form,
@@ -635,3 +650,113 @@ def test_file_activation_presenter_preflights_without_silent_import(
         validate_gui_archive_argument(tmp_path)
     with pytest.raises(ValidationError):
         resolve_gui_launch_options(safe_mode=True, archive_path=exported_zip)
+
+
+def test_debounced_batcher_coalesces_updates_and_guards_stale_timers() -> None:
+    armed: list[tuple[int, int, Callable[[], None]]] = []
+    cancelled: list[int] = []
+    flushed: list[dict[str, SettingValue]] = []
+
+    def _arm(delay_ms: int, cb: Callable[[], None]) -> int:
+        handle = len(armed) + 1
+        armed.append((handle, delay_ms, cb))
+        return handle
+
+    def _cancel(handle: int) -> None:
+        cancelled.append(handle)
+
+    batcher = DebouncedBatcher(
+        flushed.append,
+        delay_ms=200,
+        arm_timer=_arm,
+        cancel_timer=_cancel,
+    )
+    batcher.schedule("dock.background-opacity", 0.2)
+    batcher.schedule("dock.background-opacity", 0.4)
+    batcher.schedule("blur.panel-sigma", 18)
+
+    assert batcher.delay_ms == 200
+    assert batcher.has_pending is True
+    assert cancelled == [1, 2]
+    assert batcher.pending_snapshot() == {
+        "dock.background-opacity": 0.4,
+        "blur.panel-sigma": 18,
+    }
+    assert flushed == []
+
+    # Stale callback from handle 1 must be ignored.
+    armed[0][2]()
+    assert flushed == []
+
+    # Active callback fires and delivers single coalesced batch.
+    armed[-1][2]()
+    assert flushed == [
+        {"dock.background-opacity": 0.4, "blur.panel-sigma": 18}
+    ]
+    assert batcher.has_pending is False
+    assert batcher.flush() is False
+
+    batcher.schedule("blur.dock-sigma", 24)
+    assert batcher.flush() is True
+    assert flushed[-1] == {"blur.dock-sigma": 24}
+
+    batcher.schedule("blur.dock-sigma", 30)
+    batcher.cancel()
+    assert batcher.has_pending is False
+    assert len(flushed) == 2
+
+    with pytest.raises(ValueError):
+        DebouncedBatcher(flushed.append, delay_ms=0)
+    with pytest.raises(ValueError):
+        DebouncedBatcher(flushed.append, arm_timer=_arm)
+
+
+def test_tweaker_page_and_extension_dialog_presenters(
+    fake_adapter: FakeSystemAdapter,
+    service: ThemeCraftService,
+) -> None:
+    fake_adapter.installed_extensions.discard("blur-my-shell@aunetx")
+    fake_adapter.enabled_extensions.discard("blur-my-shell@aunetx")
+    service.backup_native()
+    service.apply_profile("ubuntu-native")
+
+    vm = build_tweaker_page_view(service)
+    assert vm.dirty_banner.visible is False
+    assert len(vm.presets) == 4
+    assert len(list_tweak_preset_choices()) == 4
+    assert len(vm.extensions) == 12
+    assert vm.controls.show_install_blur_cta is True
+
+    service.apply_tweaks({"dock.background-opacity": 0.45})
+    vm_dirty = build_tweaker_page_view(service)
+    assert vm_dirty.dirty_banner.visible is True
+    assert vm_dirty.dirty_banner.override_count >= 1
+    assert vm_dirty.dirty_banner.can_commit is False
+    assert vm_dirty.dirty_banner.can_save_as is True
+    assert vm_dirty.dirty_banner.can_discard is True
+
+    service.save_tweaks_as_profile("custom-glass", name="Custom Glass")
+    service.apply_tweaks({"dock.background-opacity": 0.3})
+    vm_custom = build_tweaker_page_view(service)
+    assert vm_custom.dirty_banner.visible is True
+    assert vm_custom.dirty_banner.can_commit is True
+
+    assert transparency_mode_from_index(2) is DockTransparencyMode.DYNAMIC
+    assert build_click_minimize_patch(True)
+    assert build_floating_island_patch(True)
+    assert build_smart_autohide_patch(True)
+
+    plan = service.plan_install_extensions(["blur-my-shell@aunetx"])
+    install_vm = build_extension_install_confirm_view(plan)
+    assert install_vm.relogin_required is True
+    assert len(install_vm.to_download) == 1
+    assert "Wayland" in install_vm.body
+
+    dock_row = next(
+        r for r in vm.extensions if r.uuid == "ubuntu-dock@ubuntu.com"
+    )
+    sys_clean = build_extension_clean_confirm_view(dock_row)
+    assert sys_clean.destructive is False
+    tool_row = dataclasses.replace(dock_row, ownership=ExtensionOwnership.TOOL)
+    tool_clean = build_extension_clean_confirm_view(tool_row)
+    assert tool_clean.destructive is True

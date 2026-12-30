@@ -7,10 +7,12 @@ This is a leaf module. It may import only ``theme_craft.models`` and
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from theme_craft.errors import SafetyViolationError
 from theme_craft.models.enums import (
     ExtensionRole,
+    ExtensionSlot,
     SettingBackend,
     ThemeComponent,
     ValueType,
@@ -31,6 +33,8 @@ BASELINE_FILE_NAME = "native.json"
 ROLLBACK_DIR_NAME = "rollback"
 ROLLBACK_FILE_NAME = "last.json"
 GTK4_MANIFEST_FILE_NAME = "gtk4-managed.json"
+MANAGED_INSTALLS_FILE_NAME = "managed_installs.json"
+TWEAK_OVERRIDES_FILE_NAME = "tweak_overrides.json"
 TXN_DIR_NAME = "txn"
 LOCK_FILE_NAME = "lock"
 GTK4_CONFIG_DIR_NAME = "gtk-4.0"
@@ -61,6 +65,8 @@ SHA256_HEX_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 MANIFEST_SCHEMA_VERSION = 1
 SETTINGS_SCHEMA_VERSION = 1
 CATALOG_SCHEMA_VERSION = 1
+MANAGED_INSTALLS_SCHEMA_VERSION = 1
+TWEAK_OVERRIDES_SCHEMA_VERSION = 1
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SETTINGS_BYTES = 64 * 1024
 MAX_CATALOG_BYTES = 1024 * 1024
@@ -69,12 +75,22 @@ MAX_ARCHIVE_ENTRIES = 512
 MAX_ARCHIVE_SINGLE_FILE_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_STORE_DOWNLOAD_BYTES = 64 * 1024 * 1024
+MAX_EXTENSION_INFO_BYTES = 256 * 1024
+MAX_EXTENSION_ZIP_BYTES = 16 * 1024 * 1024
+MAX_EXTENSION_SINGLE_FILE_BYTES = 16 * 1024 * 1024
+MAX_EXTENSION_TOTAL_BYTES = 32 * 1024 * 1024
+EXTENSIONS_ORG_BASE_URL = "https://extensions.gnome.org"
 STORE_STREAM_CHUNK_SIZE = 64 * 1024
 STORE_TIMEOUT_SECONDS = 15.0
 MAX_ARCHIVE_COMPRESSION_RATIO = 100.0
 COMMAND_TIMEOUT_SECONDS = 10.0
 MAX_CRASH_LOG_FILES = 5
 MAX_CRASH_LOG_BYTES = 32 * 1024
+
+MIN_OPACITY = 0.0
+MAX_OPACITY = 1.0
+MIN_BLUR_SIGMA = 0
+MAX_BLUR_SIGMA = 100
 
 # ---------------------------------------------------------------------------
 # Appearance key whitelist
@@ -84,8 +100,12 @@ _INTERFACE = "org.gnome.desktop.interface"
 _BACKGROUND = "org.gnome.desktop.background"
 _WM_PREFERENCES = "org.gnome.desktop.wm.preferences"
 _SHELL = "org.gnome.shell"
+SHELL_DISABLED_EXTENSIONS_DCONF_PATH = "/org/gnome/shell/disabled-extensions"
 USER_THEME_DCONF_DIR = "/org/gnome/shell/extensions/user-theme/"
 DOCK_DCONF_DIR = "/org/gnome/shell/extensions/dash-to-dock/"
+BLUR_MY_SHELL_DCONF_DIR = "/org/gnome/shell/extensions/blur-my-shell/"
+BLUR_PANEL_DCONF_DIR = f"{BLUR_MY_SHELL_DCONF_DIR}panel/"
+BLUR_DOCK_DCONF_DIR = f"{BLUR_MY_SHELL_DCONF_DIR}dash-to-dock/"
 
 
 def _gsettings_key(
@@ -207,11 +227,80 @@ APPEARANCE_KEYS: tuple[SettingKey, ...] = (
         "autohide",
         ValueType.BOOLEAN,
     ),
+    _dconf_key("dock.click-action", _C.LAYOUT, DOCK_DCONF_DIR, "click-action"),
+    _dconf_key(
+        "dock.transparency-mode",
+        _C.LAYOUT,
+        DOCK_DCONF_DIR,
+        "transparency-mode",
+    ),
+    _dconf_key(
+        "dock.background-opacity",
+        _C.LAYOUT,
+        DOCK_DCONF_DIR,
+        "background-opacity",
+        ValueType.DOUBLE,
+    ),
+    _dconf_key(
+        "blur.panel-blur",
+        _C.THEME,
+        BLUR_PANEL_DCONF_DIR,
+        "blur",
+        ValueType.BOOLEAN,
+    ),
+    _dconf_key(
+        "blur.panel-sigma",
+        _C.THEME,
+        BLUR_PANEL_DCONF_DIR,
+        "sigma",
+        ValueType.INT,
+    ),
+    _dconf_key(
+        "blur.panel-brightness",
+        _C.THEME,
+        BLUR_PANEL_DCONF_DIR,
+        "brightness",
+        ValueType.DOUBLE,
+    ),
+    _dconf_key(
+        "blur.dock-blur",
+        _C.THEME,
+        BLUR_DOCK_DCONF_DIR,
+        "blur",
+        ValueType.BOOLEAN,
+    ),
+    _dconf_key(
+        "blur.dock-sigma",
+        _C.THEME,
+        BLUR_DOCK_DCONF_DIR,
+        "sigma",
+        ValueType.INT,
+    ),
 )
 
 APPEARANCE_KEYS_BY_ID: dict[str, SettingKey] = {
     key.key_id: key for key in APPEARANCE_KEYS
 }
+
+TWEAK_KEY_IDS: tuple[str, ...] = (
+    "dock.dock-position",
+    "dock.dash-max-icon-size",
+    "dock.extend-height",
+    "dock.dock-fixed",
+    "dock.autohide",
+    "dock.click-action",
+    "dock.transparency-mode",
+    "dock.background-opacity",
+    "blur.panel-blur",
+    "blur.panel-sigma",
+    "blur.panel-brightness",
+    "blur.dock-blur",
+    "blur.dock-sigma",
+)
+
+TWEAK_KEYS: tuple[SettingKey, ...] = tuple(
+    APPEARANCE_KEYS_BY_ID[key_id] for key_id in TWEAK_KEY_IDS
+)
 
 # Controlled safe-mode emergency fuse key (never allowed in manifest.json).
 EMERGENCY_DISABLE_USER_EXTENSIONS_KEY: SettingKey = _gsettings_key(
@@ -239,6 +328,7 @@ ARCHIVE_DCONF_PATHS: tuple[str, ...] = (
     USER_THEME_DCONF_DIR,
     "/org/gnome/desktop/background/",
     DOCK_DCONF_DIR,
+    BLUR_MY_SHELL_DCONF_DIR,
 )
 
 # ---------------------------------------------------------------------------
@@ -279,53 +369,92 @@ SAFETY_RED_LINES: tuple[str, ...] = (
 )
 
 # ---------------------------------------------------------------------------
-# Managed extension pool
+# Managed extension pool & mutual-exclusion slots
 # ---------------------------------------------------------------------------
 
 _R = ExtensionRole
+_S = ExtensionSlot
+
+BLUR_MY_SHELL_UUID = "blur-my-shell@aunetx"
+UBUNTU_DOCK_UUID = "ubuntu-dock@ubuntu.com"
+DASH_TO_DOCK_UUID = "dash-to-dock@micxgx.gmail.com"
+DASH_TO_PANEL_UUID = "dash-to-panel@jderose9.github.io"
+USER_THEME_UUID = "user-theme@gnome-shell-extensions.gcampax.github.com"
 
 MANAGED_EXTENSIONS: tuple[ManagedExtension, ...] = (
-    ManagedExtension("ubuntu-dock@ubuntu.com", "Ubuntu Dock", _R.DOCK),
-    ManagedExtension("dash-to-dock@micxgx.gmail.com", "Dash to Dock", _R.DOCK),
+    ManagedExtension(UBUNTU_DOCK_UUID, "Ubuntu Dock", _R.DOCK, _S.DOCK),
+    ManagedExtension(DASH_TO_DOCK_UUID, "Dash to Dock", _R.DOCK, _S.DOCK),
+    ManagedExtension(DASH_TO_PANEL_UUID, "Dash to Panel", _R.PANEL, _S.DOCK),
     ManagedExtension(
-        "dash-to-panel@jderose9.github.io", "Dash to Panel", _R.PANEL
+        "tilingshell@ferrarodomenico.com", "Tiling Shell", _R.TILING, _S.TILING
     ),
-    ManagedExtension(
-        "tilingshell@ferrarodomenico.com", "Tiling Shell", _R.TILING
-    ),
-    ManagedExtension(
-        "user-theme@gnome-shell-extensions.gcampax.github.com",
-        "User Themes",
-        _R.SHELL_THEME,
-    ),
-    ManagedExtension("blur-my-shell@aunetx", "Blur my Shell", _R.BLUR),
-    ManagedExtension("arcmenu@arcmenu.com", "ArcMenu", _R.MENU),
+    ManagedExtension(USER_THEME_UUID, "User Themes", _R.SHELL_THEME, _S.THEME),
+    ManagedExtension(BLUR_MY_SHELL_UUID, "Blur my Shell", _R.BLUR, _S.BLUR),
+    ManagedExtension("arcmenu@arcmenu.com", "ArcMenu", _R.MENU, _S.MENU),
     ManagedExtension(
         "just-perfection-desktop@just-perfection",
         "Just Perfection",
         _R.TWEAKS,
+        _S.PANEL,
     ),
     ManagedExtension(
         "rounded-window-corners@fxgn",
         "Rounded Window Corners Reborn",
         _R.EFFECTS,
+        _S.CORNERS,
     ),
     ManagedExtension(
         "burn-my-windows@schneegans.github.com",
         "Burn My Windows",
         _R.EFFECTS,
+        _S.EFFECTS,
     ),
     ManagedExtension(
         "compiz-windows-effect@hermes83.github.com",
         "Compiz Windows Effect",
         _R.EFFECTS,
+        _S.EFFECTS,
     ),
-    ManagedExtension("logomenu@aryan_k", "Logo Menu", _R.MENU),
+    ManagedExtension("logomenu@aryan_k", "Logo Menu", _R.MENU, _S.MENU),
 )
 
 MANAGED_EXTENSION_UUIDS: frozenset[str] = frozenset(
     extension.uuid for extension in MANAGED_EXTENSIONS
 )
+
+MANAGED_EXTENSIONS_BY_UUID: dict[str, ManagedExtension] = {
+    extension.uuid: extension for extension in MANAGED_EXTENSIONS
+}
+
+EXTENSION_SLOTS_BY_UUID: dict[str, ExtensionSlot] = {
+    extension.uuid: extension.slot for extension in MANAGED_EXTENSIONS
+}
+
+_DOCK_KEY_TUPLE: tuple[SettingKey, ...] = tuple(
+    key for key in APPEARANCE_KEYS if key.dconf_path.startswith(DOCK_DCONF_DIR)
+)
+_BLUR_KEY_TUPLE: tuple[SettingKey, ...] = tuple(
+    key
+    for key in APPEARANCE_KEYS
+    if key.dconf_path.startswith(BLUR_MY_SHELL_DCONF_DIR)
+)
+_USER_THEME_KEY_TUPLE: tuple[SettingKey, ...] = (
+    APPEARANCE_KEYS_BY_ID["user-theme.name"],
+)
+
+EXTENSION_SETTING_KEYS: dict[str, tuple[SettingKey, ...]] = {
+    UBUNTU_DOCK_UUID: _DOCK_KEY_TUPLE,
+    DASH_TO_DOCK_UUID: _DOCK_KEY_TUPLE,
+    BLUR_MY_SHELL_UUID: _BLUR_KEY_TUPLE,
+    USER_THEME_UUID: _USER_THEME_KEY_TUPLE,
+}
+
+# Shared dconf sibling map (ubuntu-dock and dash-to-dock read/write the same
+# /org/gnome/shell/extensions/dash-to-dock/ directory).
+SHARED_DCONF_EXTENSION_SIBLINGS: dict[str, frozenset[str]] = {
+    UBUNTU_DOCK_UUID: frozenset({DASH_TO_DOCK_UUID}),
+    DASH_TO_DOCK_UUID: frozenset({UBUNTU_DOCK_UUID}),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -396,3 +525,25 @@ def ensure_managed_extension(uuid: str) -> str:
     if uuid not in MANAGED_EXTENSION_UUIDS:
         raise SafetyViolationError(f"扩展不在托管池中，拒绝操作：{uuid}")
     return uuid
+
+
+def deduplicate_extensions_by_slot(uuids: Iterable[str]) -> tuple[str, ...]:
+    """Keep at most one managed extension per slot in canonical pool order.
+
+    Used when snapshotting a live desktop so that capturing ``ubuntu-native``
+    never fails even if the host session had two same-slot extensions active.
+
+    Args:
+        uuids: Candidate extension UUIDs observed on the desktop.
+
+    Returns:
+        Sorted tuple of managed extension UUIDs with unique slots.
+    """
+    present = frozenset(u for u in uuids if u in MANAGED_EXTENSION_UUIDS)
+    chosen: list[str] = []
+    used_slots: set[ExtensionSlot] = set()
+    for ext in MANAGED_EXTENSIONS:
+        if ext.uuid in present and ext.slot not in used_slots:
+            used_slots.add(ext.slot)
+            chosen.append(ext.uuid)
+    return tuple(sorted(chosen))

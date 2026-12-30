@@ -25,6 +25,12 @@ from theme_craft.models import (
     DesktopIntegrationReport,
     DesktopIntegrationStatus,
     ExportReport,
+    ExtensionCleanReport,
+    ExtensionDeploymentPlan,
+    ExtensionInstallReport,
+    ExtensionReconcileReport,
+    ExtensionsOverview,
+    ExtensionToggleReport,
     ImportInspectionReport,
     ImportReport,
     NativeBaseline,
@@ -36,6 +42,10 @@ from theme_craft.models import (
     StoreItem,
     SwitchReport,
     ThemeProfile,
+    TweakApplyReport,
+    TweakBatchWrite,
+    TweakDiscardReport,
+    TweakStateReport,
     ValidationIssue,
 )
 
@@ -870,3 +880,293 @@ def _crash_log_headline(
         return f"已清空本地脱敏崩溃日志（共清理 {count} 份）。"
     state = "已开启" if enabled else "已关闭（默认）"
     return f"本地脱敏崩溃日志状态：{state}"
+
+
+def _serialize_batch(batch: TweakBatchWrite) -> dict[str, object]:
+    """Serialise one :class:`TweakBatchWrite` for JSON output."""
+    return {
+        "dconf_dir": batch.dconf_dir,
+        "entries": {k: v for k, v in batch.entries},
+    }
+
+
+def format_tweak_status(report: TweakStateReport) -> CommandOutput:
+    """Build output for ``theme-craft tweak status``."""
+    data: dict[str, object] = {
+        "active_profile_id": report.active_profile_id,
+        "active_profile_locked": report.active_profile_locked,
+        "can_commit_to_active": report.can_commit_to_active,
+        "is_dirty": report.is_dirty,
+        "base_profile_id": report.base_profile_id,
+        "current_values": dict(report.current_values),
+        "base_values": dict(report.base_values),
+        "overrides": dict(report.overrides),
+        "blur_installed": report.blur_installed,
+        "blur_enabled": report.blur_enabled,
+        "blur_pending": report.blur_pending,
+        "dock_installed": report.dock_installed,
+        "warnings": list(report.warnings),
+    }
+    dirty_text = (
+        f"存在 {len(report.overrides)} 项未保存微调"
+        if report.is_dirty
+        else "干净（无未保存微调）"
+    )
+    lines = [
+        f"当前激活方案：{report.active_profile_id or '（未设置）'}"
+        f"{' [锁定]' if report.active_profile_locked else ''}",
+        f"微调覆盖层状态：{dirty_text}",
+        (
+            "Blur my Shell 状态："
+            f"{'已启用' if report.blur_enabled else '未启用'} "
+            f"（{'已安装' if report.blur_installed else '未安装'}）"
+        ),
+    ]
+    for key_id, value in report.overrides.items():
+        before = report.base_values.get(key_id)
+        lines.append(f"  * {key_id}: {before!r} -> {value!r}")
+    for warn in report.warnings:
+        lines.append(f"  ! 提示：{warn}")
+    return CommandOutput(
+        command="tweak status", data=data, text="\n".join(lines)
+    )
+
+
+def format_tweak_apply(
+    report: TweakApplyReport, *, command: str
+) -> CommandOutput:
+    """Build output for ``theme-craft tweak preset|set``."""
+    data: dict[str, object] = {
+        "dry_run": report.dry_run,
+        "preset": report.preset,
+        "is_dirty": report.state.is_dirty,
+        "base_profile_id": report.state.base_profile_id,
+        "batches": [_serialize_batch(b) for b in report.batches],
+        "overrides": dict(report.state.overrides),
+        "warnings": list(report.warnings),
+    }
+    prefix = "[预演模式] " if report.dry_run else ""
+    label = f"预设 '{report.preset}'" if report.preset else "自定义微调参数"
+    lines = [
+        f"{prefix}已下发{label}"
+        f"（共 {len(report.batches)} 个原子 dconf 批次）："
+    ]
+    for batch in report.batches:
+        pairs = ", ".join(f"{k}={v!r}" for k, v in batch.entries)
+        lines.append(f"  - [dconf load {batch.dconf_dir}] {pairs}")
+    for warn in report.warnings:
+        lines.append(f"  ! 提示：{warn}")
+    return CommandOutput(command=command, data=data, text="\n".join(lines))
+
+
+def format_tweak_commit_or_save(
+    profile: ThemeProfile, *, mode: str
+) -> CommandOutput:
+    """Build output for ``theme-craft tweak commit|save-as``."""
+    data: dict[str, object] = {
+        "mode": mode,
+        "id": profile.profile_id,
+        "name": profile.name,
+        "updated_at": profile.updated_at,
+        "is_dirty": False,
+    }
+    if mode == "commit":
+        text = (
+            f"已将微调合入当前方案 '{profile.profile_id}'"
+            f"（{profile.name}）并清空覆盖层。"
+        )
+    else:
+        text = (
+            f"已将当前基线 + 微调另存为新方案 '{profile.profile_id}'"
+            f"（{profile.name}）并设为当前激活。"
+        )
+    return CommandOutput(command=f"tweak {mode}", data=data, text=text)
+
+
+def format_tweak_discard(report: TweakDiscardReport) -> CommandOutput:
+    """Build output for ``theme-craft tweak discard``."""
+    data: dict[str, object] = {
+        "dry_run": report.dry_run,
+        "restored_batches": [
+            _serialize_batch(b) for b in report.restored_batches
+        ],
+        "reset_keys": list(report.reset_keys),
+    }
+    prefix = "[预演模式] " if report.dry_run else ""
+    total = len(report.restored_batches) + len(report.reset_keys)
+    lines = [f"{prefix}已放弃未保存微调并批量还原基线（共 {total} 步）。"]
+    for batch in report.restored_batches:
+        pairs = ", ".join(f"{k}={v!r}" for k, v in batch.entries)
+        lines.append(f"  - [还原 {batch.dconf_dir}] {pairs}")
+    for key_id in report.reset_keys:
+        lines.append(f"  - [重置默认] {key_id}")
+    return CommandOutput(
+        command="tweak discard", data=data, text="\n".join(lines)
+    )
+
+
+def format_extensions_overview(overview: ExtensionsOverview) -> CommandOutput:
+    """Build output for ``theme-craft extensions status``."""
+    data: dict[str, object] = {
+        "shell_version": overview.shell_version,
+        "pending_enable": list(overview.pending_enable),
+        "extensions": [
+            {
+                "uuid": item.uuid,
+                "display_name": item.display_name,
+                "role": item.role.value,
+                "slot": item.slot.value,
+                "installed": item.installed,
+                "enabled": item.enabled,
+                "pending_enable": item.pending_enable,
+                "ownership": item.ownership.value,
+            }
+            for item in overview.items
+        ],
+        "warnings": list(overview.warnings),
+    }
+    lines = [
+        "托管扩展白名单池状态"
+        f"（GNOME Shell: {overview.shell_version or '?'}）："
+    ]
+    for item in overview.items:
+        state = (
+            "已启用"
+            if item.enabled
+            else (
+                "待重登生效"
+                if item.pending_enable
+                else ("已停用" if item.installed else "未安装")
+            )
+        )
+        lines.append(
+            f"- {item.uuid} ({item.display_name}) "
+            f"[槽位:{item.slot.value} | 来源:{item.ownership.value} | {state}]"
+        )
+    for warn in overview.warnings:
+        lines.append(f"警告：{warn}")
+    return CommandOutput(
+        command="extensions status", data=data, text="\n".join(lines)
+    )
+
+
+def format_extension_plan(plan: ExtensionDeploymentPlan) -> CommandOutput:
+    """Build output for ``theme-craft extensions plan <profile_id>``."""
+    data: dict[str, object] = {
+        "profile_id": plan.target_label,
+        "to_download": list(plan.to_download),
+        "to_enable": list(plan.to_enable),
+        "to_disable": list(plan.to_disable),
+        "pending_relogin": list(plan.pending_relogin),
+        "already_enabled": list(plan.already_enabled),
+        "relogin_required": plan.relogin_required,
+    }
+    lines = [
+        f"方案 '{plan.target_label}' 的托管扩展部署前声明清单：",
+        f"  需下载安装：{', '.join(plan.to_download) or '（无）'}",
+        f"  已装将启用：{', '.join(plan.to_enable) or '（无）'}",
+        f"  切换将自动停用：{', '.join(plan.to_disable) or '（无）'}",
+        f"  待重登生效：{', '.join(plan.pending_relogin) or '（无）'}",
+    ]
+    if plan.relogin_required:
+        lines.append(
+            "  ! 提示：Wayland 会话下新下载的扩展落盘后需注销重登方可启用。"
+        )
+    return CommandOutput(
+        command="extensions plan", data=data, text="\n".join(lines)
+    )
+
+
+def format_extension_install(report: ExtensionInstallReport) -> CommandOutput:
+    """Build output for ``theme-craft extensions install``."""
+    data: dict[str, object] = {
+        "dry_run": report.dry_run,
+        "shell_version": report.shell_version,
+        "pending_enable": list(report.pending_enable),
+        "items": [
+            {
+                "uuid": item.uuid,
+                "action": item.action,
+                "enabled": item.enabled,
+                "pending_relogin": item.pending_relogin,
+                "version_tag": item.version_tag,
+                "message": item.message,
+            }
+            for item in report.items
+        ],
+        "warnings": list(report.warnings),
+    }
+    prefix = "[预演模式] " if report.dry_run else ""
+    lines = [f"{prefix}托管扩展安装结果："]
+    for item in report.items:
+        lines.append(f"  - {item.uuid} [{item.action}]: {item.message}")
+    for warn in report.warnings:
+        lines.append(f"  ! 提示：{warn}")
+    return CommandOutput(
+        command="extensions install", data=data, text="\n".join(lines)
+    )
+
+
+def format_extension_toggle(report: ExtensionToggleReport) -> CommandOutput:
+    """Build output for ``theme-craft extensions enable|disable``."""
+    verb = "enable" if report.desired_enabled else "disable"
+    data: dict[str, object] = {
+        "uuid": report.uuid,
+        "desired_enabled": report.desired_enabled,
+        "dry_run": report.dry_run,
+        "changed": report.changed,
+        "disabled_conflicts": list(report.disabled_conflicts),
+        "suppressed_in_dconf": report.suppressed_in_dconf,
+        "message": report.message,
+    }
+    lines = [report.message]
+    if report.disabled_conflicts:
+        joined = ", ".join(report.disabled_conflicts)
+        lines.append(f"  已自动停用同槽位互斥扩展：{joined}")
+    return CommandOutput(
+        command=f"extensions {verb}", data=data, text="\n".join(lines)
+    )
+
+
+def format_extension_clean(report: ExtensionCleanReport) -> CommandOutput:
+    """Build output for ``theme-craft extensions clean``."""
+    data: dict[str, object] = {
+        "uuid": report.uuid,
+        "ownership": report.ownership.value,
+        "mode": report.mode.value,
+        "dry_run": report.dry_run,
+        "uninstalled": report.uninstalled,
+        "disabled": report.disabled,
+        "reset_keys": list(report.reset_keys),
+        "message": report.message,
+    }
+    lines = [report.message]
+    if report.reset_keys:
+        lines.append(f"  已重置白名单键：{', '.join(report.reset_keys)}")
+    return CommandOutput(
+        command="extensions clean", data=data, text="\n".join(lines)
+    )
+
+
+def format_extension_reconcile(
+    report: ExtensionReconcileReport,
+) -> CommandOutput:
+    """Build output for ``theme-craft extensions reconcile``."""
+    data: dict[str, object] = {
+        "enabled": list(report.enabled),
+        "still_pending": list(report.still_pending),
+        "warnings": list(report.warnings),
+    }
+    lines = [
+        f"已同步待生效扩展：新启用 {len(report.enabled)} 项，"
+        f"仍待重登 {len(report.still_pending)} 项。"
+    ]
+    for uuid in report.enabled:
+        lines.append(f"  + 已启用：{uuid}")
+    for uuid in report.still_pending:
+        lines.append(f"  ~ 待重登：{uuid}")
+    for warn in report.warnings:
+        lines.append(f"  ! 警告：{warn}")
+    return CommandOutput(
+        command="extensions reconcile", data=data, text="\n".join(lines)
+    )

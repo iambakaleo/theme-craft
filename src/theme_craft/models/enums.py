@@ -137,3 +137,70 @@ class StoreSource(str, Enum):
 
     BUILTIN = "builtin"
     REMOTE = "remote"
+
+
+class ExtensionSlot(str, Enum):
+    """Mutual-exclusion functional slot of a managed GNOME Shell extension."""
+
+    DOCK = "dock"
+    BLUR = "blur"
+    CORNERS = "corners"
+    MENU = "menu"
+    THEME = "theme"
+    PANEL = "panel"
+    TILING = "tiling"
+    EFFECTS = "effects"
+
+
+class ExtensionOwnership(str, Enum):
+    """Provenance of a managed extension on the local system."""
+
+    NOT_INSTALLED = "not-installed"
+    TOOL = "tool"
+    SYSTEM_OR_USER = "system-or-user"
+
+
+class ExtensionCleanMode(str, Enum):
+    """Outcome mode when cleaning a managed extension."""
+
+    UNINSTALL = "uninstall"
+    DISABLE_AND_RESET = "disable-and-reset"
+    NOOP = "noop"
+
+
+class DockTransparencyMode(str, Enum):
+    """Values of dash-to-dock ``transparency-mode``."""
+
+    DEFAULT = "DEFAULT"
+    FIXED = "FIXED"
+    DYNAMIC = "DYNAMIC"
+    ADAPTIVE = "ADAPTIVE"
+
+
+class DockClickAction(str, Enum):
+    """Values of ``/org/gnome/shell/extensions/dash-to-dock/click-action``."""
+
+    SKIP = "skip"
+    MINIMIZE = "minimize"
+    LAUNCH = "launch"
+    CYCLE_WINDOWS = "cycle-windows"
+    MINIMIZE_OR_OVERVIEW = "minimize-or-overview"
+    PREVIEWS = "previews"
+    MINIMIZE_OR_PREVIEWS = "minimize-or-previews"
+    FOCUS_OR_PREVIEWS = "focus-or-previews"
+    FOCUS_MINIMIZE_OR_PREVIEWS = "focus-minimize-or-previews"
+    FOCUS_OR_APPSPREAD = "focus-or-appspread"
+    FOCUS_MINIMIZE_OR_APPSPREAD = "focus-minimize-or-appspread"
+    QUIT = "quit"
+
+
+class TweakPreset(str, Enum):
+    """TranslucentTB-inspired visual and Ubuntu Dock pain-point presets."""
+
+    NATIVE = "native"
+    CLEAR = "clear"
+    ACRYLIC = "acrylic"
+    DYNAMIC = "dynamic"
+    DOCK_MINIMIZE = "dock-minimize"
+    DOCK_ISLAND = "dock-island"
+    DOCK_AUTOHIDE = "dock-autohide"

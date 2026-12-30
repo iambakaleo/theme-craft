@@ -11,9 +11,15 @@ import re
 from collections.abc import Sequence
 
 from theme_craft.adapters.base import CommandResult, CommandRunner
-from theme_craft.adapters.gvariant import format_gvariant, parse_gvariant
+from theme_craft.adapters.gvariant import (
+    format_gvariant,
+    format_gvariant_string_array,
+    parse_gvariant,
+    parse_gvariant_string_array,
+)
 from theme_craft.adapters.runner import SubprocessRunner
 from theme_craft.core.constants import (
+    SHELL_DISABLED_EXTENSIONS_DCONF_PATH,
     ensure_archive_path_allowed,
     ensure_extension_uuid,
     ensure_key_allowed,
@@ -190,3 +196,33 @@ class GnomeSystemAdapter:
         """Disable an extension from the managed pool."""
         ensure_managed_extension(ensure_extension_uuid(uuid))
         self._run_checked(["gnome-extensions", "disable", uuid])
+
+    def suppress_extension_in_dconf(self, uuid: str) -> bool:
+        """Safely append ``uuid`` to ``disabled-extensions`` in dconf.
+
+        Preserves every existing user-disabled extension in order and only
+        permits whitelisted managed-pool UUIDs.
+
+        Args:
+            uuid: Managed extension UUID to suppress for next login.
+
+        Returns:
+            ``True`` once ``uuid`` is present in ``disabled-extensions``.
+        """
+        ensure_managed_extension(ensure_extension_uuid(uuid))
+        raw = self._run_checked(
+            ["dconf", "read", SHELL_DISABLED_EXTENSIONS_DCONF_PATH]
+        ).stdout
+        try:
+            existing = parse_gvariant_string_array(raw)
+        except ValueError as error:
+            raise AdapterError(
+                f"无法解析 disabled-extensions：{error}"
+            ) from error
+        if uuid in existing:
+            return True
+        updated = format_gvariant_string_array((*existing, uuid))
+        self._run_checked(
+            ["dconf", "write", SHELL_DISABLED_EXTENSIONS_DCONF_PATH, updated]
+        )
+        return True

@@ -15,6 +15,7 @@ from theme_craft.cli.commands import (
     handle_delete,
     handle_desktop,
     handle_export,
+    handle_extensions,
     handle_gui,
     handle_import,
     handle_list,
@@ -22,6 +23,7 @@ from theme_craft.cli.commands import (
     handle_save,
     handle_status,
     handle_store,
+    handle_tweak,
 )
 from theme_craft.cli.output import (
     EXIT_OK,
@@ -51,6 +53,8 @@ _HANDLERS: dict[str, CommandHandler] = {
     "store": handle_store,
     "desktop": handle_desktop,
     "crash-log": handle_crash_log,
+    "tweak": handle_tweak,
+    "extensions": handle_extensions,
 }
 
 
@@ -137,6 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_store_subparser(subparsers, fmt_parent)
     _add_desktop_subparser(subparsers, fmt_parent)
     _add_crash_log_subparser(subparsers, fmt_parent)
+    _add_tweak_subparser(subparsers, fmt_parent)
+    _add_extensions_subparser(subparsers, fmt_parent)
 
     subparsers.add_parser(
         "rollback",
@@ -514,6 +520,180 @@ def _add_crash_log_subparser(
         "clear",
         parents=[nested_fmt],
         help="彻底清空所有已记录的本地崩溃日志文件",
+    )
+
+
+def _add_tweak_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    fmt_parent: argparse.ArgumentParser,
+) -> None:
+    """Register ``tweak status|preset|set|commit|save-as|discard``."""
+    nested_fmt = _build_format_parent("nested_output_format")
+    tweak_parser = subparsers.add_parser(
+        "tweak",
+        parents=[fmt_parent],
+        help="仿 TranslucentTB 实时分层视觉与 Dock 手感微调（零原方案污染）",
+    )
+    tweak_parser.add_argument(
+        "--dry-run",
+        dest="tweak_dry_run",
+        action="store_true",
+        help="仅计算并输出原子 dconf 批量计划，不执行任何写入",
+    )
+    tweak_sub = tweak_parser.add_subparsers(
+        dest="tweak_action",
+        required=True,
+        metavar="<action>",
+    )
+    tweak_sub.add_parser(
+        "status",
+        parents=[nested_fmt],
+        help="查看当前微调覆盖层状态、未保存键值与扩展可用性",
+    )
+
+    preset_parser = tweak_sub.add_parser(
+        "preset",
+        parents=[nested_fmt],
+        help="一键应用 TranslucentTB 风格预设或 Dock 手感预设",
+    )
+    preset_parser.add_argument(
+        "preset_name",
+        metavar="<name>",
+        help="预设名称（native、clear、acrylic、dynamic 等）",
+    )
+    preset_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预演预设产生的原子批量写入，不修改桌面或磁盘",
+    )
+
+    set_parser = tweak_sub.add_parser(
+        "set",
+        parents=[nested_fmt],
+        help="按 dconf 目录分组原子下发一项或多项微调键值（<key>=<val>）",
+    )
+    set_parser.add_argument(
+        "assignments",
+        nargs="+",
+        metavar="<key>=<val>",
+        help="白名单微调键值（如 dock.background-opacity=0.35）",
+    )
+    set_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预演微调批量写入，不修改桌面或磁盘",
+    )
+
+    tweak_sub.add_parser(
+        "commit",
+        parents=[nested_fmt],
+        help="将未保存的微调合入当前激活方案并清空覆盖层（锁定方案拒绝）",
+    )
+
+    save_as_parser = tweak_sub.add_parser(
+        "save-as",
+        parents=[nested_fmt],
+        help="以当前基线 + 微调创建全新自定义方案并设为激活",
+    )
+    save_as_parser.add_argument("profile_id", metavar="<id>", help="新方案 ID")
+    save_as_parser.add_argument(
+        "--name",
+        default=None,
+        help="新方案显示名称（默认使用方案 ID）",
+    )
+    save_as_parser.add_argument(
+        "--description",
+        default="",
+        help="可选方案描述文本",
+    )
+
+    discard_parser = tweak_sub.add_parser(
+        "discard",
+        parents=[nested_fmt],
+        help="按记录的基线值批量原子还原桌面并清空微调覆盖层",
+    )
+    discard_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预演待还原的基线键值，不修改桌面或磁盘",
+    )
+
+
+def _add_extensions_subparser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    fmt_parent: argparse.ArgumentParser,
+) -> None:
+    """Register ``extensions status|plan|install|enable|disable|clean``."""
+    nested_fmt = _build_format_parent("nested_output_format")
+    ext_parser = subparsers.add_parser(
+        "extensions",
+        parents=[fmt_parent],
+        help="管理 12 项白名单托管扩展生命周期、所有权账本与 Wayland 队列",
+    )
+    ext_parser.add_argument(
+        "--yes",
+        dest="ext_yes",
+        action="store_true",
+        help="跳过联网下载或清除操作前的二次交互确认",
+    )
+    ext_parser.add_argument(
+        "--dry-run",
+        dest="ext_dry_run",
+        action="store_true",
+        help="仅预演部署或清理动作，不发起下载或系统修改",
+    )
+    ext_sub = ext_parser.add_subparsers(
+        dest="extensions_action",
+        required=True,
+        metavar="<action>",
+    )
+    ext_sub.add_parser(
+        "status",
+        parents=[nested_fmt],
+        help="查看托管扩展互斥槽位、来源所有权、启停状态与待重登队列",
+    )
+
+    plan_parser = ext_sub.add_parser(
+        "plan",
+        parents=[nested_fmt],
+        help="生成指定主题方案的四类扩展部署前声明清单（零网络请求）",
+    )
+    plan_parser.add_argument("profile_id", metavar="<profile_id>")
+
+    install_parser = ext_sub.add_parser(
+        "install",
+        parents=[nested_fmt],
+        help="从 extensions.gnome.org 安全下载校验并安装白名单托管扩展",
+    )
+    install_parser.add_argument("uuids", nargs="+", metavar="<uuid>")
+    install_parser.add_argument("--yes", action="store_true")
+    install_parser.add_argument("--dry-run", action="store_true")
+
+    for verb, desc in (
+        ("enable", "启用已安装的白名单托管扩展（自动停用同槽位互斥扩展）"),
+        (
+            "disable",
+            "停用白名单托管扩展（失败时自动压制 disabled-extensions）",
+        ),
+    ):
+        toggle_p = ext_sub.add_parser(verb, parents=[nested_fmt], help=desc)
+        toggle_p.add_argument("uuid", metavar="<uuid>")
+        toggle_p.add_argument("--yes", action="store_true")
+        toggle_p.add_argument("--dry-run", action="store_true")
+
+    clean_parser = ext_sub.add_parser(
+        "clean",
+        parents=[nested_fmt],
+        help="安全清除托管扩展（本工具安装则卸载，系统/用户扩展仅停用重置）",
+    )
+    clean_parser.add_argument("uuid", metavar="<uuid>")
+    clean_parser.add_argument("--yes", action="store_true")
+    clean_parser.add_argument("--dry-run", action="store_true")
+
+    ext_sub.add_parser(
+        "reconcile",
+        parents=[nested_fmt],
+        help="对注销重登后已被 GNOME Shell 识别的队列扩展完成启用",
     )
 
 

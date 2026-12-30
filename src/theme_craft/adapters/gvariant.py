@@ -1,14 +1,15 @@
 """Format and parse the GVariant text notation used by gsettings/dconf.
 
-Only the scalar types needed for appearance keys are supported. Parsing
-uses :func:`ast.literal_eval`, which evaluates literals only and never
-executes code.
+Only the scalar types and string arrays needed for whitelisted keys are
+supported. Parsing uses :func:`ast.literal_eval`, which evaluates literals
+only and never executes code.
 """
 
 from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Sequence
 
 from theme_craft.models.enums import ValueType
 from theme_craft.models.settings import SettingValue
@@ -16,6 +17,7 @@ from theme_craft.models.settings import SettingValue
 _TYPE_PREFIX = re.compile(
     r"^(?:@[a-z]+|byte|int16|uint16|int32|uint32|int64|uint64|handle)\s+"
 )
+_ARRAY_PREFIX = re.compile(r"^@as\s+")
 
 
 def format_gvariant(value: SettingValue, value_type: ValueType) -> str:
@@ -42,6 +44,24 @@ def format_gvariant(value: SettingValue, value_type: ValueType) -> str:
             raise ValueError(f"期望浮点数，实际为 {value!r}")
         return repr(float(value))
     return _format_integer(value, value_type)
+
+
+def format_gvariant_string_array(items: Sequence[str]) -> str:
+    """Encode a sequence of strings as a GVariant ``as`` literal.
+
+    Args:
+        items: Strings to encode.
+
+    Returns:
+        ``@as []`` when empty, or ``['a', 'b']``.
+
+    Raises:
+        ValueError: If any item is not a valid string without NUL bytes.
+    """
+    if not items:
+        return "@as []"
+    encoded = [_format_string(item) for item in items]
+    return f"[{', '.join(encoded)}]"
 
 
 def _format_string(value: SettingValue) -> str:
@@ -88,6 +108,34 @@ def parse_gvariant(text: str, value_type: ValueType) -> SettingValue | None:
     if value_type is ValueType.DOUBLE:
         return float(cleaned)
     return int(cleaned)
+
+
+def parse_gvariant_string_array(text: str) -> tuple[str, ...]:
+    """Parse GVariant ``as`` output from ``dconf read`` into a tuple.
+
+    Args:
+        text: Raw stdout from ``dconf read`` (may be empty if unset).
+
+    Returns:
+        Tuple of decoded strings (empty tuple when unset or ``@as []``).
+
+    Raises:
+        ValueError: If ``text`` is not a valid GVariant string array.
+    """
+    cleaned = _ARRAY_PREFIX.sub("", text.strip())
+    if not cleaned:
+        return ()
+    if not (cleaned.startswith("[") and cleaned.endswith("]")):
+        raise ValueError(f"不是 GVariant 字符串数组：{text!r}")
+    try:
+        decoded = ast.literal_eval(cleaned)
+    except (SyntaxError, ValueError) as error:
+        raise ValueError(f"不是 GVariant 字符串数组：{text!r}") from error
+    if not isinstance(decoded, list) or not all(
+        isinstance(item, str) for item in decoded
+    ):
+        raise ValueError(f"不是 GVariant 字符串数组：{text!r}")
+    return tuple(decoded)
 
 
 def _parse_string(text: str) -> str:

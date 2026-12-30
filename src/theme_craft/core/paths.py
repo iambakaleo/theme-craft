@@ -16,11 +16,13 @@ from theme_craft.core.constants import (
     GTK4_MANIFEST_FILE_NAME,
     LOCK_FILE_NAME,
     LOGS_DIR_NAME,
+    MANAGED_INSTALLS_FILE_NAME,
     PROFILES_DIR_NAME,
     ROLLBACK_DIR_NAME,
     ROLLBACK_FILE_NAME,
     SETTINGS_FILE_NAME,
     STATE_FILE_NAME,
+    TWEAK_OVERRIDES_FILE_NAME,
     TXN_DIR_NAME,
 )
 
@@ -141,6 +143,16 @@ class AppPaths:
     def gtk4_manifest_file(self) -> Path:
         """Tracking manifest of GTK4 entries owned by Theme Craft."""
         return self.state_dir / GTK4_MANIFEST_FILE_NAME
+
+    @property
+    def managed_installs_file(self) -> Path:
+        """Ledger tracking tool-installed extensions & Wayland queue."""
+        return self.state_dir / MANAGED_INSTALLS_FILE_NAME
+
+    @property
+    def tweak_overrides_file(self) -> Path:
+        """State file storing uncommitted TranslucentTB tweak overrides."""
+        return self.state_dir / TWEAK_OVERRIDES_FILE_NAME
 
     @property
     def txn_dir(self) -> Path:

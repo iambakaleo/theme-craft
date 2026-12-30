@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from theme_craft.adapters.base import CommandResult, CommandRunner
@@ -11,6 +11,7 @@ from theme_craft.core.constants import (
     ensure_key_allowed,
     ensure_managed_extension,
 )
+from theme_craft.errors import AdapterError
 from theme_craft.models.settings import SettingKey, SettingValue
 
 DAILY_CLIPBOARD_EXT = "clipboard-indicator@tudmotu.com"
@@ -41,6 +42,14 @@ DEFAULT_STOCK_SETTINGS: dict[str, SettingValue | None] = {
     "dock.extend-height": True,
     "dock.dock-fixed": True,
     "dock.autohide": None,
+    "dock.click-action": None,
+    "dock.transparency-mode": None,
+    "dock.background-opacity": None,
+    "blur.panel-blur": None,
+    "blur.panel-sigma": None,
+    "blur.panel-brightness": None,
+    "blur.dock-blur": None,
+    "blur.dock-sigma": None,
 }
 
 DEFAULT_INSTALLED_EXTENSIONS: frozenset[str] = frozenset(
@@ -70,6 +79,7 @@ DEFAULT_DCONF_DUMPS: dict[str, str] = {
     "/org/gnome/shell/extensions/dash-to-dock/": (
         "[/]\ndock-position='LEFT'\n"
     ),
+    "/org/gnome/shell/extensions/blur-my-shell/": "[/]\n",
 }
 
 
@@ -99,11 +109,16 @@ class _FaultRule:
 class FakeCommandRunner:
     """In-memory ``CommandRunner`` recording every ``argv`` vector."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        on_succeeded: Callable[[tuple[str, ...]], None] | None = None,
+    ) -> None:
         """Initialise empty call history and programmable responses."""
         self.calls: list[tuple[str, ...]] = []
+        self.stdin_calls: list[tuple[tuple[str, ...], str | None]] = []
         self._responses: dict[tuple[str, ...], CommandResult] = {}
         self._errors: dict[tuple[str, ...], Exception] = {}
+        self._on_succeeded = on_succeeded
 
     def set_response(
         self,
@@ -126,16 +141,22 @@ class FakeCommandRunner:
         """Configure ``error`` to be raised when ``argv`` is executed."""
         self._errors[tuple(argv)] = error
 
-    def run(self, argv: Sequence[str]) -> CommandResult:
+    def run(
+        self, argv: Sequence[str], *, input_text: str | None = None
+    ) -> CommandResult:
         """Record ``argv`` and return the configured result."""
         key = tuple(str(part) for part in argv)
         self.calls.append(key)
+        self.stdin_calls.append((key, input_text))
         if key in self._errors:
             raise self._errors[key]
-        return self._responses.get(
+        result = self._responses.get(
             key,
             CommandResult(argv=key, returncode=0, stdout="", stderr=""),
         )
+        if result.succeeded and self._on_succeeded is not None:
+            self._on_succeeded(key)
+        return result
 
 
 class FakeSystemAdapter:
@@ -170,12 +191,25 @@ class FakeSystemAdapter:
         self.unsupported_keys: set[str] = (
             set() if unsupported_keys is None else set(unsupported_keys)
         )
+        self.disabled_extensions_dconf: list[str] = []
         self.dconf_dumps: dict[str, str] = dict(DEFAULT_DCONF_DUMPS)
         self.read_calls: list[AdapterCall] = []
         self.write_calls: list[AdapterCall] = []
         self.all_calls: list[AdapterCall] = []
-        self.runner = FakeCommandRunner()
+        self.batch_calls: list[
+            tuple[str, tuple[tuple[str, SettingValue], ...]]
+        ] = []
+        self.runner = FakeCommandRunner(
+            on_succeeded=self._on_runner_command_succeeded
+        )
         self._faults: list[_FaultRule] = []
+
+    def _on_runner_command_succeeded(self, argv: tuple[str, ...]) -> None:
+        """Mirror ``gnome-extensions uninstall <uuid>`` in memory."""
+        if len(argv) == 3 and argv[:2] == ("gnome-extensions", "uninstall"):
+            uuid = argv[2]
+            self.installed_extensions.discard(uuid)
+            self.enabled_extensions.discard(uuid)
 
     @property
     def command_runner(self) -> CommandRunner:
@@ -195,10 +229,11 @@ class FakeSystemAdapter:
         self._faults.append(_FaultRule(method, target, exc, times))
 
     def clear_logs(self) -> None:
-        """Reset recorded read/write call logs."""
+        """Reset recorded read/write/batch call logs."""
         self.read_calls.clear()
         self.write_calls.clear()
         self.all_calls.clear()
+        self.batch_calls.clear()
 
     def _record_read(self, method: str, target: str = "") -> None:
         """Record a read-only call and check fault rules."""
@@ -253,9 +288,24 @@ class FakeSystemAdapter:
     def write_settings_batch(
         self, items: Sequence[tuple[SettingKey, SettingValue]]
     ) -> None:
-        """Write a batch of whitelisted keys into in-memory settings."""
+        """Validate shared dconf dir and write a batch of whitelisted keys."""
+        if not items:
+            return
+        prefix: str | None = None
         for key, _value in items:
             ensure_key_allowed(key)
+            current = key.dconf_path.rsplit("/", 1)[0] + "/"
+            if prefix is None:
+                prefix = current
+            elif current != prefix:
+                raise AdapterError(
+                    f"批量写入仅支持同目录 dconf 键：{prefix} != {current}"
+                )
+        assert prefix is not None
+        self._check_fault("write_settings_batch", prefix)
+        self.batch_calls.append(
+            (prefix, tuple((k.key_id, v) for k, v in items))
+        )
         for key, value in items:
             self.write_setting(key, value)
 
@@ -292,3 +342,11 @@ class FakeSystemAdapter:
         ensure_managed_extension(uuid)
         self._record_write("disable_extension", uuid)
         self.enabled_extensions.discard(uuid)
+
+    def suppress_extension_in_dconf(self, uuid: str) -> bool:
+        """Append a managed extension UUID to ``disabled_extensions_dconf``."""
+        ensure_managed_extension(uuid)
+        self._record_write("suppress_extension_in_dconf", uuid)
+        if uuid not in self.disabled_extensions_dconf:
+            self.disabled_extensions_dconf.append(uuid)
+        return True

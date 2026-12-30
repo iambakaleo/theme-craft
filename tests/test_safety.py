@@ -84,7 +84,7 @@ def _imported_modules(tree: ast.AST) -> set[str]:
 
 def test_whitelist_keys_and_archives_disjoint_from_blacklists() -> None:
     # S-01: Whitelisted keys & archive paths have zero overlap with blacklists.
-    assert len(APPEARANCE_KEYS) == 19
+    assert len(APPEARANCE_KEYS) == 27
     assert len(EMERGENCY_KEYS) == 1
     assert EMERGENCY_DISABLE_USER_EXTENSIONS_KEY in EMERGENCY_KEYS
     key_ids = [key.key_id for key in ALLOWED_KEYS]
@@ -358,3 +358,40 @@ def test_builtin_curated_packages_strictly_obey_all_safety_red_lines(
         imported = svc.import_package(pkg_path)
         assert set(imported.profile.extensions) <= MANAGED_EXTENSION_UUIDS
         assert imported.profile.locked is False
+
+
+def test_extension_slots_and_tweaker_bounds_enforce_safety_red_lines() -> None:
+    # S-10: Every managed extension has a valid slot (dock group is unified),
+    # and tweak validation rejects blacklisted or out-of-range inputs.
+    from theme_craft.core.constants import (
+        DASH_TO_DOCK_UUID,
+        DASH_TO_PANEL_UUID,
+        EXTENSION_SLOTS_BY_UUID,
+        TWEAK_KEYS,
+        UBUNTU_DOCK_UUID,
+    )
+    from theme_craft.core.tweaker import validate_tweak_value
+    from theme_craft.errors import ValidationError
+    from theme_craft.models import ExtensionSlot
+
+    assert len(EXTENSION_SLOTS_BY_UUID) == 12
+    assert EXTENSION_SLOTS_BY_UUID[UBUNTU_DOCK_UUID] is ExtensionSlot.DOCK
+    assert EXTENSION_SLOTS_BY_UUID[DASH_TO_DOCK_UUID] is ExtensionSlot.DOCK
+    assert EXTENSION_SLOTS_BY_UUID[DASH_TO_PANEL_UUID] is ExtensionSlot.DOCK
+
+    for key in TWEAK_KEYS:
+        assert key.backend is SettingBackend.DCONF
+        ensure_key_allowed(key)
+
+    with pytest.raises(SafetyViolationError):
+        validate_tweak_value("interface.text-scaling-factor", 1.25)
+    with pytest.raises(SafetyViolationError):
+        validate_tweak_value("/org/gnome/mutter/experimental-features", "x")
+    with pytest.raises(ValidationError):
+        validate_tweak_value("dock.background-opacity", 1.5)
+    with pytest.raises(ValidationError):
+        validate_tweak_value("dock.background-opacity", -0.1)
+    with pytest.raises(ValidationError):
+        validate_tweak_value("blur.panel-sigma", 150)
+    with pytest.raises(ValidationError):
+        validate_tweak_value("blur.panel-sigma", -5)

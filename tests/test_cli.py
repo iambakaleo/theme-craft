@@ -604,3 +604,176 @@ def test_cli_gui_safe_mode_and_archive_argument_without_gi(
     )
     assert invocations[-1]["safe_mode"] is False
     assert invocations[-1]["archive_path"] == archive.resolve()
+
+
+def test_cli_tweak_lifecycle_set_preset_commit_save_as_discard(
+    capsys: pytest.CaptureFixture[str],
+    fake_adapter: FakeSystemAdapter,
+    service: ThemeCraftService,
+) -> None:
+    service.backup_native()
+    service.apply_profile("ubuntu-native")
+
+    assert (
+        main(
+            ["--format", "json", "tweak", "status"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    assert (
+        main(
+            [
+                "--format",
+                "json",
+                "tweak",
+                "set",
+                "dock.background-opacity=0.35",
+                "dock.click-action=minimize-or-previews",
+            ],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert fake_adapter.settings["dock.background-opacity"] == 0.35
+
+    rc_commit = main(
+        ["--format", "json", "tweak", "commit"],
+        service_factory=lambda: service,
+    )
+    assert rc_commit != EXIT_OK
+    err_commit = json.loads(capsys.readouterr().out)
+    assert err_commit["error"]["type"] == "ProfileLockedError"
+
+    assert (
+        main(
+            [
+                "--format",
+                "json",
+                "tweak",
+                "save-as",
+                "my-glass",
+                "--name",
+                "My Glass",
+            ],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert any(p.profile_id == "my-glass" for p in service.list_profiles())
+
+    assert (
+        main(
+            ["--format", "json", "tweak", "preset", "acrylic", "--dry-run"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    assert (
+        main(
+            [
+                "--format",
+                "json",
+                "tweak",
+                "set",
+                "dock.background-opacity=0.2",
+            ],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+
+    assert (
+        main(
+            ["--format", "json", "tweak", "discard"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert fake_adapter.settings["dock.background-opacity"] == 0.35
+
+
+def test_cli_extensions_status_plan_confirm_toggle_clean_reconcile(
+    capsys: pytest.CaptureFixture[str],
+    fake_adapter: FakeSystemAdapter,
+    service: ThemeCraftService,
+) -> None:
+    dock_uuid = "ubuntu-dock@ubuntu.com"
+    blur_uuid = "blur-my-shell@aunetx"
+    service.backup_native()
+    fake_adapter.installed_extensions.add(dock_uuid)
+    fake_adapter.enabled_extensions.add(dock_uuid)
+    fake_adapter.installed_extensions.discard(blur_uuid)
+    fake_adapter.enabled_extensions.discard(blur_uuid)
+
+    for argv in (
+        ["--format", "json", "extensions", "status"],
+        ["--format", "json", "extensions", "plan", "ubuntu-native"],
+        [
+            "--format",
+            "json",
+            "extensions",
+            "install",
+            blur_uuid,
+            "--dry-run",
+        ],
+        ["--format", "json", "extensions", "reconcile"],
+    ):
+        assert main(argv, service_factory=lambda: service) == EXIT_OK
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    rc_no_yes = main(
+        ["--format", "json", "extensions", "install", blur_uuid],
+        service_factory=lambda: service,
+    )
+    assert rc_no_yes != EXIT_OK
+    assert (
+        json.loads(capsys.readouterr().out)["error"]["type"]
+        == "ValidationError"
+    )
+
+    assert (
+        main(
+            ["--format", "json", "extensions", "disable", dock_uuid],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+    assert dock_uuid not in fake_adapter.enabled_extensions
+
+    assert (
+        main(
+            ["--format", "json", "extensions", "enable", dock_uuid],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+    assert dock_uuid in fake_adapter.enabled_extensions
+
+    rc_clean_no_yes = main(
+        ["--format", "json", "extensions", "clean", dock_uuid],
+        service_factory=lambda: service,
+    )
+    assert rc_clean_no_yes != EXIT_OK
+    capsys.readouterr()
+
+    assert (
+        main(
+            ["--format", "json", "extensions", "clean", dock_uuid, "--yes"],
+            service_factory=lambda: service,
+        )
+        == EXIT_OK
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert dock_uuid in fake_adapter.installed_extensions
+    assert dock_uuid not in fake_adapter.enabled_extensions

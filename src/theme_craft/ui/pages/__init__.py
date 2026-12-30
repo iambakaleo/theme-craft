@@ -6,6 +6,7 @@ __all__ = [
     "build_import_security_page",
     "build_my_profiles_page",
     "build_theme_store_page",
+    "build_tweaker_page",
 ]
 
 
@@ -29,4 +30,10 @@ def __getattr__(name: str) -> object:
         )
 
         return build_import_security_page
+    if name == "build_tweaker_page":
+        from theme_craft.ui.pages.tweaker import (  # noqa: PLC0415
+            build_tweaker_page,
+        )
+
+        return build_tweaker_page
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

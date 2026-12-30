@@ -9,10 +9,10 @@ Order of a switch (each step pushes an undo action on success)::
 
 Planning (:meth:`ThemeSwitcher.plan`) is read-only and produces the exact
 :class:`SwitchPlan` that execution walks through, so ``--dry-run`` shows
-precisely what a real run would do. If any step fails, the undo stack is
-unwound in reverse order and :class:`SwitchFailedError` is raised; if an
-undo fails too, :class:`RollbackFailedError` is raised and the persisted
-snapshot remains available for ``theme-craft rollback``.
+precisely what a real run would do. If a non-overlapping old extension
+cannot be disabled live, slot-graded conflict fallback suppresses it in
+``/org/gnome/shell/disabled-extensions`` and skips only conflicting
+same-slot target extensions rather than aborting the whole switch.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from theme_craft.core.backup import (
 from theme_craft.core.constants import (
     APPEARANCE_KEYS,
     APPEARANCE_KEYS_BY_ID,
+    EXTENSION_SLOTS_BY_UUID,
     MANAGED_EXTENSION_UUIDS,
     NATIVE_PROFILE_ID,
 )
@@ -44,20 +45,28 @@ from theme_craft.core.settings_map import desired_settings
 from theme_craft.core.state_store import StateStore
 from theme_craft.core.validation import require_valid_profile_id
 from theme_craft.errors import (
+    AdapterError,
     BaselineMissingError,
     Gtk4ConflictError,
     ManifestError,
     RollbackFailedError,
+    SafetyViolationError,
     SwitchFailedError,
     ThemeCraftError,
 )
-from theme_craft.models.enums import ActionKind, Gtk4Mode, ThemeComponent
+from theme_craft.models.enums import (
+    ActionKind,
+    ExtensionSlot,
+    Gtk4Mode,
+    ThemeComponent,
+)
 from theme_craft.models.options import SwitchOptions
 from theme_craft.models.profile import Gtk4Assets, ThemeProfile
 from theme_craft.models.results import (
     PlannedAction,
     SwitchPlan,
     SwitchReport,
+    SwitchWarning,
     ValidationIssue,
 )
 from theme_craft.models.settings import SettingKey, SettingValue
@@ -123,6 +132,9 @@ class _Transaction:
     snapshot: RollbackSnapshot | None = None
     staged: tuple[Gtk4Entry, ...] = ()
     warnings: list[str] = field(default_factory=list)
+    structured_warnings: list[SwitchWarning] = field(default_factory=list)
+    blocked_slots: dict[ExtensionSlot, str] = field(default_factory=dict)
+    skipped_actions: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,7 +493,7 @@ class ThemeSwitcher:
     def _execute(
         self, target: SwitchTarget, plan: SwitchPlan, previous: str | None
     ) -> SwitchReport:
-        """Run every planned action; roll back on the first failure."""
+        """Run every planned action; roll back on the first fatal failure."""
         txn = _Transaction(target, self._state.new_transaction_dir())
         undo_stack: list[_Undo] = []
         step = "preflight"
@@ -496,12 +508,20 @@ class ThemeSwitcher:
                         undo_stack.append(undo)
         except Exception as error:  # noqa: BLE001 - converted below
             self._rollback(undo_stack, txn, step, error)
-        extra = tuple(
+        post_warnings = tuple(
             ValidationIssue.warning("post-switch", message)
             for message in [*txn.warnings, *self._finish(txn)]
         )
-        final_plan = dataclasses.replace(plan, warnings=plan.warnings + extra)
-        return SwitchReport(final_plan, False, len(plan.actions), previous)
+        final_plan = dataclasses.replace(
+            plan,
+            warnings=(
+                *plan.warnings,
+                *txn.structured_warnings,
+                *post_warnings,
+            ),
+        )
+        executed = max(0, len(plan.actions) - txn.skipped_actions)
+        return SwitchReport(final_plan, False, executed, previous)
 
     def _rollback(
         self,
@@ -572,24 +592,81 @@ class ThemeSwitcher:
         return _Undo("save-snapshot", restore, only_if_clean=True)
 
     def _do_disable_extension(
-        self, action: PlannedAction, _txn: _Transaction
-    ) -> _Undo:
-        """Disable one managed extension."""
-        self._adapter.disable_extension(action.target)
-        enable = functools.partial(
-            self._adapter.enable_extension, action.target
+        self, action: PlannedAction, txn: _Transaction
+    ) -> _Undo | None:
+        """Disable one managed extension with slot-graded conflict fallback."""
+        uuid = action.target
+        try:
+            self._adapter.disable_extension(uuid)
+        except SafetyViolationError:
+            raise
+        except (AdapterError, RuntimeError, OSError) as error:
+            self._handle_disable_failure(uuid, error, txn)
+            return None
+        enable = functools.partial(self._adapter.enable_extension, uuid)
+        return _Undo(f"disable {uuid}", enable)
+
+    def _handle_disable_failure(
+        self, uuid: str, error: Exception, txn: _Transaction
+    ) -> None:
+        """Degrade gracefully when an old extension refuses live disable."""
+        suppress_note = self._try_suppress_in_dconf(uuid)
+        slot = EXTENSION_SLOTS_BY_UUID.get(uuid)
+        target_exts = txn.target.extensions or ()
+        conflicts = (
+            [
+                cand
+                for cand in target_exts
+                if cand != uuid and EXTENSION_SLOTS_BY_UUID.get(cand) == slot
+            ]
+            if slot is not None
+            else []
         )
-        return _Undo(f"disable {action.target}", enable)
+        if slot is not None and conflicts:
+            txn.blocked_slots[slot] = uuid
+            skipped = ", ".join(conflicts)
+            txn.structured_warnings.append(
+                SwitchWarning.warning(
+                    "extension-hard-conflict",
+                    f"旧扩展 {uuid} 无法即时停用（{error}），"
+                    f"已跳过启用同槽位（{slot.value}）目标扩展 {skipped} "
+                    f"以防止双开冲突；{suppress_note}",
+                    "extensions",
+                )
+            )
+            return
+        txn.structured_warnings.append(
+            SwitchWarning.warning(
+                "extension-soft-conflict",
+                f"旧扩展 {uuid} 无法即时停用（{error}），"
+                f"与目标方案无互斥槽位冲突，未阻断主切换；{suppress_note}",
+                "extensions",
+            )
+        )
+
+    def _try_suppress_in_dconf(self, uuid: str) -> str:
+        """Attempt dconf ``disabled-extensions`` fallback for next login."""
+        try:
+            self._adapter.suppress_extension_in_dconf(uuid)
+        except (AdapterError, RuntimeError, OSError) as suppress_err:
+            return (
+                f"尝试写入 disabled-extensions 兜底亦失败（{suppress_err}），"
+                "请稍后重试或注销后手动检查"
+            )
+        return "已写入 disabled-extensions 底层压制，最迟下次登录生效"
 
     def _do_enable_extension(
-        self, action: PlannedAction, _txn: _Transaction
-    ) -> _Undo:
-        """Enable one installed target extension."""
-        self._adapter.enable_extension(action.target)
-        disable = functools.partial(
-            self._adapter.disable_extension, action.target
-        )
-        return _Undo(f"enable {action.target}", disable)
+        self, action: PlannedAction, txn: _Transaction
+    ) -> _Undo | None:
+        """Enable one installed target extension unless slot-blocked."""
+        uuid = action.target
+        slot = EXTENSION_SLOTS_BY_UUID.get(uuid)
+        if slot is not None and slot in txn.blocked_slots:
+            txn.skipped_actions += 1
+            return None
+        self._adapter.enable_extension(uuid)
+        disable = functools.partial(self._adapter.disable_extension, uuid)
+        return _Undo(f"enable {uuid}", disable)
 
     def _do_stage_gtk4(
         self, _action: PlannedAction, txn: _Transaction

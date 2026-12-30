@@ -14,6 +14,8 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 from theme_craft.core.constants import LOCKED_PROFILE_IDS  # noqa: E402
 from theme_craft.errors import ThemeCraftError  # noqa: E402
 from theme_craft.models import (  # noqa: E402
+    ExtensionDeploymentPlan,
+    ExtensionInstallReport,
     ImportInspectionReport,
     ImportReport,
     SwitchReport,
@@ -29,6 +31,7 @@ from theme_craft.ui.presenters import (  # noqa: E402
     ImportTargetRequest,
     ProfileRowViewModel,
     SaveProfileRequest,
+    build_extension_install_confirm_view,
     build_import_preflight_view,
     build_profile_rows,
     default_export_filename,
@@ -671,3 +674,174 @@ def present_import_preflight_dialog(
         ctx, report, existing_rows, cleanup_archive=cleanup_archive
     )
     state.dialog.present(ctx.parent_widget)
+
+
+class _SaveTweaksAsDialogState:
+    """Modal dialog saving baseline + tweaks into a new profile."""
+
+    def __init__(
+        self,
+        ctx: UiContext,
+        existing_rows: Sequence[ProfileRowViewModel],
+    ) -> None:
+        """Build the 'Save Tweaks As New Profile' ``Adw.Dialog``."""
+        self._ctx = ctx
+        self._existing = tuple(existing_rows)
+        self._locked_ids = set(LOCKED_PROFILE_IDS) | {
+            row.profile_id for row in existing_rows if row.is_locked
+        }
+        self.dialog = Adw.Dialog(
+            title="将微调另存为新主题方案",
+            content_width=460,
+        )
+        self.id_row = Adw.EntryRow(title="新方案 ID（小写字母、数字、连字符）")
+        self.name_row = Adw.EntryRow(title="显示名称")
+        self.desc_row = Adw.EntryRow(title="方案描述（可选）")
+        self.error_label = Gtk.Label(
+            wrap=True,
+            xalign=0.0,
+            visible=False,
+            margin_top=8,
+        )
+        self.error_label.add_css_class("error")
+        self.save_button = Gtk.Button(label="另存并激活")
+        self.save_button.add_css_class("suggested-action")
+        self._assemble()
+
+    def _assemble(self) -> None:
+        """Construct header bar and form inputs."""
+        cancel_btn = Gtk.Button(label="取消")
+        cancel_btn.connect("clicked", lambda _btn: self.dialog.close())
+        self.save_button.connect("clicked", self._on_save_clicked)
+
+        header = Adw.HeaderBar(show_end_title_buttons=False)
+        header.pack_start(cancel_btn)
+        header.pack_end(self.save_button)
+
+        group = Adw.PreferencesGroup(
+            description=(
+                "以当前基线方案叠加上未保存的视觉微调创建全新方案，"
+                "原基线方案（如 Ubuntu 原生）保持完好无损。"
+            )
+        )
+        group.add(self.id_row)
+        group.add(self.name_row)
+        group.add(self.desc_row)
+
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+            margin_top=16,
+            margin_bottom=16,
+            margin_start=16,
+            margin_end=16,
+        )
+        box.append(group)
+        box.append(self.error_label)
+
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(header)
+        toolbar_view.set_content(box)
+        self.dialog.set_child(toolbar_view)
+        self.id_row.connect("changed", self._on_id_changed)
+
+    def _on_id_changed(self, _entry: Adw.EntryRow) -> None:
+        """Guard against locked profile IDs interactively."""
+        candidate = self.id_row.get_text().strip()
+        if candidate in self._locked_ids:
+            self.save_button.set_sensitive(False)
+            self.error_label.set_label(
+                f"方案「{candidate}」已锁定，不可覆盖。"
+            )
+            self.error_label.set_visible(True)
+            return
+        self.save_button.set_sensitive(True)
+        self.error_label.set_visible(False)
+
+    def _on_save_clicked(self, _button: Gtk.Button) -> None:
+        """Validate form fields and dispatch ``save_tweaks_as_profile``."""
+        try:
+            request = validate_save_profile_form(
+                self.id_row.get_text(),
+                self.name_row.get_text(),
+                self.desc_row.get_text(),
+                update=False,
+                existing_profiles=self._existing,
+            )
+        except ThemeCraftError as error:
+            feedback = format_error_feedback(error)
+            self.error_label.set_label(feedback.detail)
+            self.error_label.set_visible(True)
+            self._ctx.show_toast(feedback.toast)
+            return
+
+        self.dialog.close()
+
+        def _work() -> ThemeProfile:
+            return self._ctx.service.save_tweaks_as_profile(
+                request.profile_id,
+                name=request.name,
+                description=request.description,
+            )
+
+        def _done(profile: ThemeProfile) -> None:
+            self._ctx.show_toast(
+                f"已另存并激活新方案「{profile.name}」（{profile.profile_id}）"
+            )
+
+        self._ctx.run_task(
+            f"正在另存新主题方案「{request.profile_id}」",
+            _work,
+            on_done=_done,
+        )
+
+
+def present_save_tweaks_as_dialog(
+    ctx: UiContext,
+    existing_rows: Sequence[ProfileRowViewModel],
+) -> None:
+    """Present the modal dialog saving current tweaks as a new profile."""
+    state = _SaveTweaksAsDialogState(ctx, existing_rows)
+    state.dialog.present(ctx.parent_widget)
+
+
+def present_extension_install_confirm_dialog(
+    ctx: UiContext,
+    plan: ExtensionDeploymentPlan,
+    uuids: Sequence[str],
+) -> None:
+    """Present the pre-deployment confirmation dialog before E.G.O. downloads.
+
+    Args:
+        ctx: Shared window UI context.
+        plan: Read-only 4-bucket extension deployment plan.
+        uuids: Whitelisted extension UUIDs to install once confirmed.
+    """
+    vm = build_extension_install_confirm_view(plan)
+    target_uuids = tuple(uuids)
+
+    def _dispatch() -> None:
+        def _work() -> ExtensionInstallReport:
+            return ctx.service.install_managed_extensions(target_uuids)
+
+        def _done(report: ExtensionInstallReport) -> None:
+            if any(item.pending_relogin for item in report.items):
+                ctx.show_toast(
+                    "扩展已安全下载就绪，注销并重新登录后自动生效",
+                    timeout=6,
+                )
+                return
+            ctx.show_toast("托管扩展已安装就绪")
+
+        ctx.run_task(
+            "正在从 extensions.gnome.org 下载校验扩展", _work, on_done=_done
+        )
+
+    present_confirm_dialog(
+        ctx.parent_widget,
+        heading=vm.heading,
+        body=vm.body,
+        confirm_label=vm.confirm_label,
+        destructive=False,
+        on_confirm=_dispatch,
+    )

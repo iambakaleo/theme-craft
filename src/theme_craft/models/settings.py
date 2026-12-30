@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 
 from theme_craft.models.enums import (
     ColorScheme,
+    DockClickAction,
     DockPosition,
+    DockTransparencyMode,
     SettingBackend,
     ThemeComponent,
     ValueType,
@@ -61,8 +63,32 @@ class FontSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class BlurSettings:
+    """Blur My Shell top-panel and dock visual settings."""
+
+    panel_blur: bool | None = None
+    panel_sigma: int | None = None
+    panel_brightness: float | None = None
+    dock_blur: bool | None = None
+    dock_sigma: int | None = None
+
+    def has_any(self) -> bool:
+        """Return ``True`` when at least one blur field is configured."""
+        return any(
+            value is not None
+            for value in (
+                self.panel_blur,
+                self.panel_sigma,
+                self.panel_brightness,
+                self.dock_blur,
+                self.dock_sigma,
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AppearanceSettings:
-    """Themes, colours, wallpaper and fonts of a profile."""
+    """Themes, colours, wallpaper, fonts and blur effects of a profile."""
 
     gtk_theme: str | None = None
     icon_theme: str | None = None
@@ -72,17 +98,21 @@ class AppearanceSettings:
     accent_color: str | None = None
     wallpaper: WallpaperSettings = field(default_factory=WallpaperSettings)
     fonts: FontSettings = field(default_factory=FontSettings)
+    blur: BlurSettings = field(default_factory=BlurSettings)
 
 
 @dataclass(frozen=True, slots=True)
 class DockSettings:
-    """Dock (dash-to-dock / ubuntu-dock) layout settings."""
+    """Dock (dash-to-dock / ubuntu-dock) layout and visual settings."""
 
     position: DockPosition | None = None
     icon_size: int | None = None
     extend_height: bool | None = None
     fixed: bool | None = None
     autohide: bool | None = None
+    click_action: DockClickAction | None = None
+    transparency_mode: DockTransparencyMode | None = None
+    background_opacity: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

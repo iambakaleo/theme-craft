@@ -232,7 +232,7 @@ def test_only_layout_writes_button_layout_and_dock_keys(
 @pytest.mark.parametrize(
     "fail_step",
     [
-        "disable-extension",
+        "stage-gtk4",
         "install-gtk4",
         "write-setting",
         "enable-extension",
@@ -244,7 +244,7 @@ def test_fault_at_each_step_rolls_back_all_state(
     fake_adapter: FakeSystemAdapter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # W-07 (③): Fault in disable/GTK4/write/enable rolls everything back.
+    # W-07 (③): Fatal fault in GTK4/write/enable rolls everything back.
     harness = _Harness(app_paths, fake_adapter)
     harness.baseline.capture()
     harness.add_profile("base-theme", gtk4_mode=Gtk4Mode.COPY)
@@ -273,8 +273,12 @@ def test_fault_at_each_step_rolls_back_all_state(
     before_state = harness.state.load_state()
     boom = RuntimeError(f"boom at {fail_step}")
 
-    if fail_step == "disable-extension":
-        fake_adapter.inject_failure("disable_extension", "*", boom)
+    if fail_step == "stage-gtk4":
+        monkeypatch.setattr(
+            harness.gtk4,
+            "stage_managed",
+            lambda *_a, **_kw: (_ for _ in ()).throw(boom),
+        )
     elif fail_step == "install-gtk4":
         monkeypatch.setattr(
             harness.gtk4,
@@ -686,3 +690,120 @@ def test_differential_extension_switch_failure_rolls_back_accurately(
         c for c in fake_adapter.write_calls if c.target == shared_dock
     ]
     assert touched_dock == []
+
+
+def test_disable_failure_hard_slot_conflict_skips_target_and_suppresses(
+    app_paths: AppPaths, fake_adapter: FakeSystemAdapter
+) -> None:
+    # W-22: Hard slot conflict (old ubuntu-dock fails to disable while target
+    # wants dash-to-panel + blur-my-shell) -> skips enabling dash-to-panel,
+    # enables blur-my-shell, writes disabled-extensions fallback, and commits.
+    from theme_craft.errors import CommandFailedError
+
+    old_dock = "ubuntu-dock@ubuntu.com"
+    new_panel = "dash-to-panel@jderose9.github.io"
+    new_blur = "blur-my-shell@aunetx"
+    fake_adapter.installed_extensions.update({old_dock, new_panel, new_blur})
+    fake_adapter.enabled_extensions = {old_dock, DAILY_DING_EXT}
+
+    harness = _Harness(app_paths, fake_adapter)
+    harness.baseline.capture()
+    harness.add_profile(
+        "win-panel",
+        gtk4_mode=Gtk4Mode.COPY,
+        extensions=(new_panel, new_blur),
+    )
+    fake_adapter.clear_logs()
+    fake_adapter.inject_failure(
+        "disable_extension",
+        old_dock,
+        CommandFailedError(
+            ["gnome-extensions", "disable", old_dock], 1, "locked"
+        ),
+    )
+
+    report = harness.switcher.apply("win-panel", SwitchOptions())
+    assert harness.state.load_state().active_profile_id == "win-panel"
+    assert fake_adapter.settings["interface.gtk-theme"] == "WhiteSur-Light"
+    assert new_blur in fake_adapter.enabled_extensions
+    assert new_panel not in fake_adapter.enabled_extensions
+    assert old_dock in fake_adapter.disabled_extensions_dconf
+    assert any(
+        w.code == "extension-hard-conflict"
+        and old_dock in w.message
+        and new_panel in w.message
+        for w in report.plan.warnings
+    )
+
+
+def test_disable_failure_soft_conflict_continues_and_suppresses_in_dconf(
+    app_paths: AppPaths, fake_adapter: FakeSystemAdapter
+) -> None:
+    # W-23: Soft conflict (old user-theme fails to disable while target only
+    # enables blur-my-shell in a different slot) -> switch completes cleanly
+    # and suppresses old extension in disabled-extensions for next login.
+    old_theme = "user-theme@gnome-shell-extensions.gcampax.github.com"
+    new_blur = "blur-my-shell@aunetx"
+    fake_adapter.installed_extensions.update({old_theme, new_blur})
+    fake_adapter.enabled_extensions = {old_theme, DAILY_CLIPBOARD_EXT}
+
+    harness = _Harness(app_paths, fake_adapter)
+    harness.baseline.capture()
+    harness.add_profile(
+        "blur-only",
+        gtk4_mode=Gtk4Mode.NONE,
+        extensions=(new_blur,),
+    )
+    fake_adapter.clear_logs()
+    fake_adapter.inject_failure(
+        "disable_extension", old_theme, RuntimeError("D-Bus timeout")
+    )
+
+    report = harness.switcher.apply("blur-only", SwitchOptions())
+    assert harness.state.load_state().active_profile_id == "blur-only"
+    assert new_blur in fake_adapter.enabled_extensions
+    assert old_theme in fake_adapter.disabled_extensions_dconf
+    assert any(
+        w.code == "extension-soft-conflict" and old_theme in w.message
+        for w in report.plan.warnings
+    )
+
+
+def test_gnome_adapter_suppress_extension_preserves_user_entries() -> None:
+    # W-24: GnomeSystemAdapter.suppress_extension_in_dconf appends without
+    # dropping unmanaged user-disabled extensions and blocks unmanaged UUIDs.
+    from fakes import FakeCommandRunner
+    from theme_craft.adapters.gnome import GnomeSystemAdapter
+    from theme_craft.core.constants import SHELL_DISABLED_EXTENSIONS_DCONF_PATH
+    from theme_craft.errors import SafetyViolationError
+
+    runner = FakeCommandRunner()
+    runner.set_response(
+        ["dconf", "read", SHELL_DISABLED_EXTENSIONS_DCONF_PATH],
+        stdout="['ding@rastersoft.com']\n",
+    )
+    adapter = GnomeSystemAdapter(runner)
+
+    with pytest.raises(SafetyViolationError):
+        adapter.suppress_extension_in_dconf(DAILY_DING_EXT)
+
+    assert (
+        adapter.suppress_extension_in_dconf("ubuntu-dock@ubuntu.com") is True
+    )
+    assert (
+        "dconf",
+        "write",
+        SHELL_DISABLED_EXTENSIONS_DCONF_PATH,
+        "['ding@rastersoft.com', 'ubuntu-dock@ubuntu.com']",
+    ) in runner.calls
+
+    # Idempotent when already present in disabled-extensions.
+    runner.calls.clear()
+    runner.set_response(
+        ["dconf", "read", SHELL_DISABLED_EXTENSIONS_DCONF_PATH],
+        stdout="['ding@rastersoft.com', 'ubuntu-dock@ubuntu.com']\n",
+    )
+    assert (
+        adapter.suppress_extension_in_dconf("ubuntu-dock@ubuntu.com") is True
+    )
+    assert len(runner.calls) == 1
