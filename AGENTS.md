@@ -19,7 +19,7 @@ models/  <--  adapters/  <--  core/  <--  cli/ & ui/
 - **`src/theme_craft/adapters/`**：外部系统交互隔离层。
   - `runner.py` 中的 `SubprocessRunner` 是全仓库**唯一**允许调用 `subprocess.run` 的位置（强制 `shell=False`、列表参数、显式超时、最小化环境变量）。
   - `gnome.py` 实现 `SystemAdapter` Protocol，只接受通过白名单与格式校验的参数。
-- **`src/theme_craft/core/`**：核心领域与事务引擎（`backup`、`gtk4_manager`、`manifest`、`profile_store`、`state_store`、`switcher`、`service`、`store_api`）。
+- **`src/theme_craft/core/`**：核心领域与事务引擎（`backup`、`gtk4_manager`、`manifest`、`packager`、`profile_store`、`state_store`、`switcher`、`service`、`store_api`）。
   - `core/` 内部逻辑只依赖 `SystemAdapter` Protocol，**绝不**直接实例化 `GnomeSystemAdapter`；唯一的真实适配器组装点位于 `ThemeCraftService.create_default()`。
 - **`src/theme_craft/cli/` 与 `src/theme_craft/ui/`**：表现层。
   - **严禁**直接导入或调用 `adapters/`，也**严禁**直接访问 `core/` 内部模块（如 `switcher`、`profile_store`、`gtk4_manager`、`backup`、`state_store`）；所有业务读写必须经由 `ThemeCraftService` 门面（以及 `ThemeStoreProvider` 商店协议）。
@@ -58,7 +58,7 @@ models/  <--  adapters/  <--  core/  <--  cli/ & ui/
    - `/org/gnome/desktop/interface/` 混有缩放相关键，**严禁**对该路径做整路径 `dconf dump` 或 `dconf load`。
 3. **扩展托管池边界**：只允许读取与启停 `MANAGED_EXTENSIONS` 池内的扩展；池外的日常扩展（桌面图标、托盘、剪贴板、系统监视器等）一律不得触碰，`manifest.json` 引用池外扩展直接判定校验失败。
 4. **GTK4 资产安全**：
-   - `$XDG_CONFIG_HOME/gtk-4.0/` 是唯一允许写入的配置子目录，且只管理 `gtk4-managed.json` 追踪清单中登记的条目。
+   - `$XDG_CONFIG_HOME/gtk-4.0/`（或由 `$THEME_CRAFT_GTK4_DIR` 显式指定的隔离目录）是唯一允许写入的 GTK4 配置目标，且只管理 `gtk4-managed.json` 追踪清单中登记的条目。
    - 若目标位置已存在非托管的同名用户文件，必须立即抛出 `Gtk4ConflictError` 中止，不覆盖也不挪动。
    - 若追踪条目被用户手动修改（哈希或软链目标不一致），卸载/暂存时保留原位并产生警告，绝不静默删除。
    - 严禁写入 `GTK_THEME` 环境变量，严禁修改 `environment.d`、`~/.profile` 或 `/etc/environment`。
@@ -66,7 +66,17 @@ models/  <--  adapters/  <--  core/  <--  cli/ & ui/
    - `manifest.json` 仅承载静态配置数据，绝不执行任何外部脚本；出现 `scripts`、`post_install` 等未知字段一律报错拒绝。
    - 方案 ID、壁纸相对路径、`gtk4.source_dir` 与资产条目（含跟随软链后的真实路径）必须通过 `resolve_inside` 校验，严禁逃逸出对应根目录。
 6. **原生方案锁定保护**：`ubuntu-native` 属于硬编码锁定方案（`LOCKED_PROFILE_IDS`），即使磁盘 manifest 被手工篡改 `locked: false` 也不可删除或通过 `save` 覆盖；删除当前激活方案前必须先自动回退至 `ubuntu-native`。
-7. **宿主机桌面保护**：开发调试与自动化测试期间，严禁在未重定向 `HOME` / `XDG_*` 的情况下对开发者真实 Ubuntu 会话执行写入命令；测试必须拦截真实 `subprocess.run` 并清理 `DBUS_SESSION_BUS_ADDRESS`。
+7. **宿主机桌面保护与真机沙箱隔离规范**：
+   - 开发调试与自动化测试期间，严禁在未隔离目录的情况下对开发者真实 Ubuntu 会话执行写入命令；单元测试必须拦截真实 `subprocess.run` 并清理 `DBUS_SESSION_BUS_ADDRESS` 与 `THEME_CRAFT_GTK4_DIR`。
+   - **GNOME / dconf 读写分裂陷阱（严禁在真机调试时覆写 `XDG_CONFIG_HOME`）**：在真实 GNOME 桌面会话中，`gsettings get` / `dconf read` 从本地 `$XDG_CONFIG_HOME/dconf/user` 读取配置，而 `gsettings set` / `dconf write` 则通过会话 D-Bus 请求宿主机 `dconf-service` 写入真实 `~/.config/dconf/user`。一旦覆写 `XDG_CONFIG_HOME`，将导致读取侧看到空库默认值、写入侧改写宿主机真实桌面，进而造成差量规划与回滚失效。
+   - **正确真机沙箱试跑方式**：保持 `XDG_CONFIG_HOME` 不变，仅重定向 `XDG_DATA_HOME`、`XDG_STATE_HOME` 与 `THEME_CRAFT_GTK4_DIR`（均须为绝对路径）：
+     ```bash
+     SANDBOX_DIR="$(mktemp -d)"
+     XDG_DATA_HOME="$SANDBOX_DIR/data" \
+     XDG_STATE_HOME="$SANDBOX_DIR/state" \
+     THEME_CRAFT_GTK4_DIR="$SANDBOX_DIR/gtk-4.0" \
+     .venv/bin/theme-craft status --format json
+     ```
 
 ---
 

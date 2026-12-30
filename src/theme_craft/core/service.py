@@ -26,6 +26,7 @@ from theme_craft.core.constants import (
 )
 from theme_craft.core.fs import exclusive_lock
 from theme_craft.core.gtk4_manager import Gtk4Manager
+from theme_craft.core.packager import ThemePackager
 from theme_craft.core.paths import AppPaths
 from theme_craft.core.profile_store import ProfileStore
 from theme_craft.core.settings_map import (
@@ -46,6 +47,11 @@ from theme_craft.errors import (
 from theme_craft.models.enums import Gtk4Mode
 from theme_craft.models.extension import ExtensionStatus, ManagedExtension
 from theme_craft.models.options import SwitchOptions
+from theme_craft.models.packaging import (
+    ExportReport,
+    ImportInspectionReport,
+    ImportReport,
+)
 from theme_craft.models.profile import Gtk4Assets, ProfileSummary, ThemeProfile
 from theme_craft.models.results import SwitchPlan, SwitchReport
 from theme_craft.models.state import (
@@ -85,6 +91,12 @@ class ThemeCraftService:
             baseline=self._baseline,
             gtk4=self._gtk4,
             state=self._state,
+        )
+        self._packager = ThemePackager(
+            paths=paths,
+            adapter=adapter,
+            store=self._profiles,
+            gtk4=self._gtk4,
         )
         self._store_provider = store_provider or NullStoreProvider()
 
@@ -352,3 +364,71 @@ class ThemeCraftService:
             reverted = True
         self._profiles.delete(profile_id)
         return DeleteReport(profile_id=profile_id, reverted_to_native=reverted)
+
+    # -- package export, preflight and import --------------------------------
+
+    def export_profile(
+        self,
+        profile_id: str,
+        output_path: Path,
+        *,
+        include_wallpaper: bool = False,
+    ) -> ExportReport:
+        """Export ``profile_id`` to a sanitized ``.utheme.zip`` archive.
+
+        Args:
+            profile_id: Identifier of the profile to export.
+            output_path: Destination archive file path.
+            include_wallpaper: Copy local ``file://`` wallpapers into the
+                archive instead of clearing host-private URIs.
+
+        Returns:
+            Summary of the exported archive.
+        """
+        return self._packager.export_profile(
+            profile_id,
+            output_path,
+            include_wallpaper=include_wallpaper,
+        )
+
+    def inspect_package(
+        self,
+        archive_path: Path,
+        *,
+        target_id: str | None = None,
+    ) -> ImportInspectionReport:
+        """Perform a read-only security and dependency preflight scan.
+
+        Args:
+            archive_path: Path to the ``.utheme.zip`` archive.
+            target_id: Optional target profile id overriding ``manifest_id``.
+
+        Returns:
+            Structured preflight report (zero filesystem writes).
+        """
+        return self._packager.inspect_package(
+            archive_path, target_id=target_id
+        )
+
+    def import_package(
+        self,
+        archive_path: Path,
+        *,
+        target_id: str | None = None,
+        overwrite: bool = False,
+    ) -> ImportReport:
+        """Validate and atomically import a ``.utheme.zip`` archive.
+
+        Args:
+            archive_path: Path to the ``.utheme.zip`` archive.
+            target_id: Optional new profile id overriding ``manifest_id``.
+            overwrite: Replace an existing unlocked profile when ``True``.
+
+        Returns:
+            Structured import outcome carrying the stored profile.
+        """
+        return self._packager.import_package(
+            archive_path,
+            target_id=target_id,
+            overwrite=overwrite,
+        )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -12,12 +14,14 @@ from theme_craft.core.service import ThemeCraftService  # noqa: E402
 from theme_craft.errors import ThemeCraftError  # noqa: E402
 from theme_craft.models import (  # noqa: E402
     DeleteReport,
+    ExportReport,
     SwitchReport,
     ThemeComponent,
 )
 from theme_craft.ui.context import UiContext  # noqa: E402
 from theme_craft.ui.countdown import should_prompt_rollback  # noqa: E402
 from theme_craft.ui.dialogs import (  # noqa: E402
+    choose_export_archive_path,
     present_confirm_dialog,
     present_rollback_countdown_dialog,
     present_save_profile_dialog,
@@ -207,6 +211,12 @@ class _MyProfilesPageController:
             "clicked", lambda _b, vm=row_vm: self._on_apply_clicked(vm)
         )
 
+        export_btn = Gtk.Button(label="导出", valign=Gtk.Align.CENTER)
+        export_btn.set_tooltip_text("脱敏导出为 .utheme.zip 主题归档包")
+        export_btn.connect(
+            "clicked", lambda _b, vm=row_vm: self._on_export_clicked(vm)
+        )
+
         delete_btn = Gtk.Button(label="删除", valign=Gtk.Align.CENTER)
         if row_vm.can_delete:
             delete_btn.add_css_class("destructive-action")
@@ -217,8 +227,10 @@ class _MyProfilesPageController:
         )
 
         self._row_buttons.append((apply_btn, row_vm.can_apply))
+        self._row_buttons.append((export_btn, row_vm.can_export))
         self._row_buttons.append((delete_btn, row_vm.can_delete))
         row.add_suffix(apply_btn)
+        row.add_suffix(export_btn)
         row.add_suffix(delete_btn)
         return row
 
@@ -247,6 +259,36 @@ class _MyProfilesPageController:
 
         self._ctx.run_task(
             f"正在应用方案「{row_vm.title}」",
+            _work,
+            on_done=_done,
+        )
+
+    def _on_export_clicked(self, row_vm: ProfileRowViewModel) -> None:
+        """Choose an output file and export ``row_vm`` asynchronously."""
+        choose_export_archive_path(
+            self._ctx,
+            row_vm.profile_id,
+            row_vm.title,
+            lambda dest: self._dispatch_export(row_vm, dest),
+        )
+
+    def _dispatch_export(
+        self, row_vm: ProfileRowViewModel, output_path: Path
+    ) -> None:
+        """Run sanitized ``export_profile`` on the background worker."""
+
+        def _work() -> ExportReport:
+            return self._ctx.service.export_profile(
+                row_vm.profile_id, output_path
+            )
+
+        def _done(report: ExportReport) -> None:
+            self._ctx.show_toast(
+                f"已脱敏导出方案「{row_vm.title}」至 {report.output_path.name}"
+            )
+
+        self._ctx.run_task(
+            f"正在脱敏导出方案「{row_vm.title}」",
             _work,
             on_done=_done,
         )

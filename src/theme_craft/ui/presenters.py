@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 from theme_craft.core.constants import (
     LOCKED_PROFILE_IDS,
+    MANAGED_EXTENSIONS,
+    PACKAGE_EXTENSION,
     PROFILE_ID_PATTERN,
 )
 from theme_craft.core.service import ThemeCraftService
@@ -31,6 +33,7 @@ from theme_craft.errors import (
     InvalidProfileIdError,
     ManifestError,
     NoSnapshotError,
+    PackageError,
     ProfileExistsError,
     ProfileLockedError,
     ProfileNotFoundError,
@@ -39,10 +42,12 @@ from theme_craft.errors import (
     SwitchFailedError,
     SwitchInProgressError,
     ThemeCraftError,
+    UnsafePackageError,
     ValidationError,
 )
 from theme_craft.models import (
     ALL_COMPONENTS,
+    ImportInspectionReport,
     ProfileSummary,
     SwitchOptions,
     ThemeComponent,
@@ -66,6 +71,7 @@ class ProfileRowViewModel:
         is_valid: Whether the underlying manifest passed validation.
         problem: Validation failure message when ``is_valid`` is ``False``.
         can_apply: Whether this row's Apply button should be enabled.
+        can_export: Whether this row's Export button should be enabled.
         can_delete: Whether this row's Delete button should be enabled.
     """
 
@@ -78,6 +84,7 @@ class ProfileRowViewModel:
     is_valid: bool
     problem: str | None = None
     can_apply: bool = True
+    can_export: bool = True
     can_delete: bool = True
 
 
@@ -212,6 +219,60 @@ class ErrorFeedback:
     title: str
     detail: str
     toast: str
+
+
+@dataclass(frozen=True, slots=True)
+class ImportPreflightViewModel:
+    """Presentation data for the ``.utheme.zip`` preflight inspection dialog.
+
+    Attributes:
+        archive_name: Basename of the selected ``.utheme.zip`` file.
+        is_safe: Whether the archive passed all security and schema checks.
+        status_badge: Short status badge label (``安全通过`` or ``已拦截``).
+        status_summary: Headline summary of the preflight scan.
+        initial_profile_id: Default target profile identifier.
+        name: Display name from ``manifest.json`` (or fallback).
+        author: Author text (or fallback).
+        description: Description text (or fallback).
+        version: Profile version string.
+        size_summary: Formatted archive size, uncompressed size and file count.
+        has_collision: Whether ``initial_profile_id`` collides locally.
+        collision_notice: Warning guidance when ``has_collision`` is ``True``.
+        missing_extensions: Human-readable labels of missing extensions.
+        blocking_reasons: Blocking security or validation error messages.
+        warnings: Non-blocking compatibility warning messages.
+        can_confirm: Initial sensitivity of the 'Confirm Import' button.
+    """
+
+    archive_name: str
+    is_safe: bool
+    status_badge: str
+    status_summary: str
+    initial_profile_id: str
+    name: str
+    author: str
+    description: str
+    version: str
+    size_summary: str
+    has_collision: bool
+    collision_notice: str
+    missing_extensions: tuple[str, ...]
+    blocking_reasons: tuple[str, ...]
+    warnings: tuple[str, ...]
+    can_confirm: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ImportTargetRequest:
+    """Validated target parameters from the import preflight dialog.
+
+    Attributes:
+        target_id: Validated canonical destination profile identifier.
+        overwrite: Whether replacing an existing unlocked profile is allowed.
+    """
+
+    target_id: str
+    overwrite: bool
 
 
 COMPONENT_CHOICES: tuple[ComponentChoiceViewModel, ...] = (
@@ -546,6 +607,19 @@ _ERROR_TEMPLATES: tuple[tuple[type[ThemeCraftError], str, str, str], ...] = (
         "方案清单损坏或校验失败",
     ),
     (
+        UnsafePackageError,
+        "拦截到高风险主题归档包",
+        "该主题包触发了安全防线（如路径穿越、压缩炸弹、脚本或可执行文件），"
+        "已被安全预检拦截且未解压任何文件。",
+        "危险主题包已被安全拦截",
+    ),
+    (
+        PackageError,
+        "主题归档包无效或损坏",
+        "主题归档包无法打开、缺少必要资产或清单校验失败，已中止导入。",
+        "主题包无效或校验未通过",
+    ),
+    (
         ValidationError,
         "输入内容校验未通过",
         "请根据提示检查所填写或勾选的参数后重试。",
@@ -678,6 +752,7 @@ def _to_profile_row(summary: ProfileSummary) -> ProfileRowViewModel:
         is_valid=summary.is_valid,
         problem=summary.problem,
         can_apply=summary.is_valid,
+        can_export=summary.is_valid,
         can_delete=not is_locked,
     )
 
@@ -785,3 +860,193 @@ def build_import_security_view(
         has_baseline=has_baseline,
         active_profile_id=active_id,
     )
+
+
+_KIB = 1024
+_MIB = 1024 * 1024
+_EXTENSION_LABELS: dict[str, str] = {
+    ext.uuid: f"{ext.display_name} ({ext.uuid})" for ext in MANAGED_EXTENSIONS
+}
+_UNSAFE_REPORT_CODES: frozenset[str] = frozenset(
+    {
+        "encrypted-entry",
+        "executable-file",
+        "forbidden-script",
+        "path-traversal",
+        "special-file",
+        "zip-bomb",
+        "zip-symlink",
+    }
+)
+
+
+def default_export_filename(profile_id: str) -> str:
+    """Return the default sanitized archive filename for ``profile_id``.
+
+    Args:
+        profile_id: Source profile identifier.
+
+    Returns:
+        ``<profile_id>.utheme.zip``.
+    """
+    return f"{profile_id}{PACKAGE_EXTENSION}"
+
+
+def format_byte_size(num_bytes: int) -> str:
+    """Format a byte count into a compact human-readable string.
+
+    Args:
+        num_bytes: Non-negative byte size.
+
+    Returns:
+        Formatted text in ``B``, ``KiB`` or ``MiB``.
+    """
+    if num_bytes < _KIB:
+        return f"{num_bytes} B"
+    if num_bytes < _MIB:
+        return f"{num_bytes / _KIB:.1f} KiB"
+    return f"{num_bytes / _MIB:.2f} MiB"
+
+
+def _known_existing_map(
+    existing_profiles: Sequence[ProfileSummary | ProfileRowViewModel] | None,
+) -> dict[str, ProfileSummary | ProfileRowViewModel]:
+    """Index existing profiles by ``profile_id`` when provided."""
+    if existing_profiles is None:
+        return {}
+    return {item.profile_id: item for item in existing_profiles}
+
+
+def build_import_preflight_view(
+    report: ImportInspectionReport,
+    existing_profiles: (
+        Sequence[ProfileSummary | ProfileRowViewModel] | None
+    ) = None,
+) -> ImportPreflightViewModel:
+    """Transform an :class:`ImportInspectionReport` into dialog view data.
+
+    Args:
+        report: Read-only preflight inspection report.
+        existing_profiles: Optional current profile rows for collision checks.
+
+    Returns:
+        Pure-Python :class:`ImportPreflightViewModel` ready for the UI dialog.
+    """
+    by_id = _known_existing_map(existing_profiles)
+    initial_id = report.profile_id or report.manifest_id
+    has_collision = report.target_exists or (
+        bool(initial_id) and initial_id in by_id
+    )
+    collision_notice = (
+        f"方案「{initial_id}」已存在，可修改下方目标 ID 重命名导入或开启覆盖。"
+        if report.is_safe and has_collision
+        else ""
+    )
+    missing_labels = tuple(
+        _EXTENSION_LABELS.get(uuid, uuid) for uuid in report.missing_extensions
+    )
+    blocking = tuple(
+        f"{issue.field}: {issue.message}" if issue.field else issue.message
+        for issue in report.errors
+    )
+    non_collision_warnings = tuple(
+        issue.message
+        for issue in report.warnings
+        if issue.code not in {"profile-exists", "extension-missing"}
+    )
+    size_summary = (
+        f"归档 {format_byte_size(report.archive_bytes)} · "
+        f"解压后 {format_byte_size(report.total_uncompressed_bytes)}"
+        f"（共 {report.file_count} 个文件）"
+    )
+    status_badge = "安全通过" if report.is_safe else "已拦截"
+    status_summary = (
+        "已通过防路径穿越、防压缩炸弹、禁脚本与清单结构校验"
+        if report.is_safe
+        else "检测到安全风险或清单校验错误，已阻止导入"
+    )
+    return ImportPreflightViewModel(
+        archive_name=report.archive_path.name,
+        is_safe=report.is_safe,
+        status_badge=status_badge,
+        status_summary=status_summary,
+        initial_profile_id=initial_id,
+        name=report.name or "（无法解析方案名称）",
+        author=report.author or "未署名",
+        description=report.description or "无描述",
+        version=report.version or "未知",
+        size_summary=size_summary,
+        has_collision=has_collision,
+        collision_notice=collision_notice,
+        missing_extensions=missing_labels,
+        blocking_reasons=blocking,
+        warnings=non_collision_warnings,
+        can_confirm=report.is_safe and not has_collision,
+    )
+
+
+def validate_import_target_form(
+    report: ImportInspectionReport,
+    raw_target_id: str,
+    *,
+    overwrite: bool = False,
+    existing_profiles: (
+        Sequence[ProfileSummary | ProfileRowViewModel] | None
+    ) = None,
+) -> ImportTargetRequest:
+    """Validate target ID and overwrite settings for package import.
+
+    Args:
+        report: Preflight report of the candidate package.
+        raw_target_id: Target profile ID entered in the preflight dialog.
+        overwrite: Whether replacing an existing unlocked profile is enabled.
+        existing_profiles: Optional snapshot of existing profiles.
+
+    Returns:
+        Validated :class:`ImportTargetRequest`.
+
+    Raises:
+        UnsafePackageError: If ``report`` flagged archive security violations.
+        ProfileLockedError: If ``report`` or ``raw_target_id`` targets a lock.
+        PackageError: If ``report`` failed format or schema checks.
+        InvalidProfileIdError: If ``raw_target_id`` is malformed.
+        ProfileExistsError: If ``raw_target_id`` collides without overwrite.
+    """
+    if not report.is_safe:
+        _raise_preflight_blocker(report)
+    target_id = raw_target_id.strip()
+    if not target_id or not PROFILE_ID_PATTERN.fullmatch(target_id):
+        raise InvalidProfileIdError(
+            f"非法方案 ID {target_id!r}：仅允许小写字母、数字和连字符"
+            "（1-64 位，且首尾不能为连字符）。"
+        )
+    if target_id in LOCKED_PROFILE_IDS:
+        raise ProfileLockedError(
+            f"方案「{target_id}」为受保护的锁定方案，禁止导入覆盖。"
+        )
+    by_id = _known_existing_map(existing_profiles)
+    existing = by_id.get(target_id)
+    if existing is not None and _is_row_locked(existing):
+        raise ProfileLockedError(f"方案「{target_id}」已锁定，禁止覆盖。")
+    collides = existing is not None or (
+        existing_profiles is None
+        and target_id == report.profile_id
+        and report.target_exists
+    )
+    if collides and not overwrite:
+        raise ProfileExistsError(
+            f"方案「{target_id}」已存在，"
+            "请修改目标方案 ID 或开启覆盖已有方案。"
+        )
+    return ImportTargetRequest(target_id=target_id, overwrite=overwrite)
+
+
+def _raise_preflight_blocker(report: ImportInspectionReport) -> None:
+    """Raise the matching domain error for an unsafe preflight report."""
+    details = "；".join(issue.message for issue in report.errors)
+    codes = {issue.code for issue in report.errors}
+    if codes & _UNSAFE_REPORT_CODES:
+        raise UnsafePackageError(details or "归档包触发安全红线")
+    if "locked-profile" in codes:
+        raise ProfileLockedError(details or "目标方案已锁定")
+    raise PackageError(details or "归档包未通过校验")

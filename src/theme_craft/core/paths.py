@@ -12,6 +12,7 @@ from theme_craft.core.constants import (
     BASELINE_DIR_NAME,
     BASELINE_FILE_NAME,
     GTK4_CONFIG_DIR_NAME,
+    GTK4_DIR_ENV_VAR,
     GTK4_MANIFEST_FILE_NAME,
     LOCK_FILE_NAME,
     PROFILES_DIR_NAME,
@@ -32,6 +33,14 @@ def _xdg_dir(
     return home / fallback
 
 
+def _gtk4_dir(env: Mapping[str, str], config_dir: Path) -> Path:
+    """Return the GTK4 directory, preferring ``THEME_CRAFT_GTK4_DIR``."""
+    override = env.get(GTK4_DIR_ENV_VAR, "")
+    if override and Path(override).is_absolute():
+        return Path(override)
+    return config_dir / GTK4_CONFIG_DIR_NAME
+
+
 @dataclass(frozen=True, slots=True)
 class AppPaths:
     """All directories Theme Craft reads or writes.
@@ -39,7 +48,8 @@ class AppPaths:
     Attributes:
         data_dir: ``$XDG_DATA_HOME/theme-craft`` (profile library).
         state_dir: ``$XDG_STATE_HOME/theme-craft`` (state, snapshots).
-        gtk4_config_dir: ``$XDG_CONFIG_HOME/gtk-4.0`` (GTK4 assets).
+        gtk4_config_dir: ``$THEME_CRAFT_GTK4_DIR`` or
+            ``$XDG_CONFIG_HOME/gtk-4.0`` (GTK4 assets).
     """
 
     data_dir: Path
@@ -66,7 +76,7 @@ class AppPaths:
         return cls(
             data_dir=data / APP_DIR_NAME,
             state_dir=state / APP_DIR_NAME,
-            gtk4_config_dir=config / GTK4_CONFIG_DIR_NAME,
+            gtk4_config_dir=_gtk4_dir(environment, config),
         )
 
     @classmethod

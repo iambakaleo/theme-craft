@@ -15,6 +15,11 @@ from theme_craft.models.enums import (
 )
 from theme_craft.models.extension import ExtensionStatus, ManagedExtension
 from theme_craft.models.options import ALL_COMPONENTS, SwitchOptions
+from theme_craft.models.packaging import (
+    ExportReport,
+    ImportInspectionReport,
+    ImportReport,
+)
 from theme_craft.models.profile import Gtk4Assets, ProfileSummary, ThemeProfile
 from theme_craft.models.results import (
     PlannedAction,
@@ -50,6 +55,7 @@ __all__ = [
     "DeleteReport",
     "DockPosition",
     "DockSettings",
+    "ExportReport",
     "ExtensionRole",
     "ExtensionStatus",
     "FontSettings",
@@ -57,6 +63,8 @@ __all__ = [
     "Gtk4Entry",
     "Gtk4EntryKind",
     "Gtk4Mode",
+    "ImportInspectionReport",
+    "ImportReport",
     "LayoutSettings",
     "ManagedExtension",
     "NativeBaseline",

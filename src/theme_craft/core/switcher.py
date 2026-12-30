@@ -313,11 +313,16 @@ class ThemeSwitcher:
                 preserved, snapshot.gtk4_entries
             )
             gtk4 = Gtk4Restore(preserved, entries)
+        extensions = (
+            None
+            if snapshot.enabled_managed_extensions is None
+            else tuple(sorted(snapshot.enabled_managed_extensions))
+        )
         return SwitchTarget(
             label=ROLLBACK_LABEL,
             new_active_id=snapshot.previous_profile_id,
             settings=dict(snapshot.settings),
-            extensions=tuple(sorted(snapshot.enabled_managed_extensions)),
+            extensions=extensions,
             gtk4=gtk4,
         )
 
@@ -515,14 +520,17 @@ class ThemeSwitcher:
     ) -> _Undo:
         """Persist a snapshot of the current state before any change."""
         previous_raw = self._state.read_snapshot_raw()
+        captured_extensions = (
+            None
+            if txn.target.extensions is None
+            else enabled_managed_extensions(self._adapter)
+        )
         snapshot = RollbackSnapshot(
             snapshot_id=self._state.new_snapshot_id(),
             created_at=utc_timestamp(),
             previous_profile_id=self._state.load_state().active_profile_id,
             settings=read_appearance_settings(self._adapter),
-            enabled_managed_extensions=enabled_managed_extensions(
-                self._adapter
-            ),
+            enabled_managed_extensions=captured_extensions,
             gtk4_entries=self._gtk4.managed_entries(),
         )
         self._state.save_snapshot(snapshot)

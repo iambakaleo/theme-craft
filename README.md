@@ -41,7 +41,7 @@ src/theme_craft/
 | 最近一次回滚快照 | `$XDG_STATE_HOME/theme-craft/rollback/last.json` |
 | GTK4 托管追踪清单 | `$XDG_STATE_HOME/theme-craft/gtk4-managed.json` |
 | 事务暂存与进程锁 | `$XDG_STATE_HOME/theme-craft/txn/`、`$XDG_STATE_HOME/theme-craft/lock` |
-| GTK4 部署目标 | `$XDG_CONFIG_HOME/gtk-4.0/`（唯一会写入的 `~/.config` 子目录） |
+| GTK4 部署目标 | `$THEME_CRAFT_GTK4_DIR`（优先）或 `$XDG_CONFIG_HOME/gtk-4.0/`（唯一会写入的 `~/.config` 子目录） |
 
 ---
 
@@ -96,21 +96,28 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/theme-craft delete my-theme --yes
 .venv/bin/theme-craft rollback
 
-# 启动 GTK4 / Libadwaita 图形界面（第一期为只读展示骨架）
+# 脱敏导出方案为 .utheme.zip / 只读安全预检 / 导入本地主题包
+.venv/bin/theme-craft export my-theme ./my-theme.utheme.zip
+.venv/bin/theme-craft import ./my-theme.utheme.zip --dry-run
+.venv/bin/theme-craft import ./my-theme.utheme.zip --id my-theme-copy
+
+# 启动 GTK4 / Libadwaita 图形界面
 .venv/bin/theme-craft gui
 # 或：.venv/bin/python -m theme_craft.ui
 ```
 
-### 4. 安全沙箱试运行（不触碰真实 `~/.config` 与本地数据）
+### 4. 安全沙箱试运行（不触碰真实 `~/.config/gtk-4.0` 与本地数据）
 
-在开发调试时，可将 `XDG_*` 指向临时目录进行只读试运行：
+> **重要提示（GNOME / dconf 读写分裂陷阱）**：在真实 GNOME 桌面会话中试跑时，**切勿覆写 `XDG_CONFIG_HOME`**。因为 `gsettings get` 会从 `$XDG_CONFIG_HOME/dconf/user` 读取本地库，而 `gsettings set` 会经由会话 D-Bus 交由宿主机 `dconf-service` 写入真实 `~/.config/dconf/user`，覆写 `XDG_CONFIG_HOME` 会引发读写分裂并导致回滚或切回原生时被差量跳过。
+>
+> 请始终使用独立环境变量 `THEME_CRAFT_GTK4_DIR`（绝对路径）隔离 GTK4 部署目录，并搭配 `XDG_DATA_HOME` 与 `XDG_STATE_HOME`：
 
 ```bash
- SANDBOX_DIR="$(mktemp -d)"
- XDG_DATA_HOME="$SANDBOX_DIR/data" \
- XDG_STATE_HOME="$SANDBOX_DIR/state" \
- XDG_CONFIG_HOME="$SANDBOX_DIR/config" \
- .venv/bin/theme-craft status --format json
+SANDBOX_DIR="$(mktemp -d)"
+XDG_DATA_HOME="$SANDBOX_DIR/data" \
+XDG_STATE_HOME="$SANDBOX_DIR/state" \
+THEME_CRAFT_GTK4_DIR="$SANDBOX_DIR/gtk-4.0" \
+.venv/bin/theme-craft status --format json
 ```
 
 ### 5. 静态检查与质量门禁

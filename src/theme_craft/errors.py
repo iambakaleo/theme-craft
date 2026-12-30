@@ -25,8 +25,16 @@ class ManifestError(ValidationError):
     """A ``manifest.json`` file is unreadable or violates the schema."""
 
 
+class PackageError(ValidationError):
+    """A ``.utheme.zip`` archive is unreadable, malformed or invalid."""
+
+
 class SafetyViolationError(ThemeCraftError):
     """An operation would cross one of the hard-coded safety red lines."""
+
+
+class UnsafePackageError(SafetyViolationError):
+    """A ``.utheme.zip`` archive violates archive safety guardrails."""
 
 
 class ProfileNotFoundError(ThemeCraftError):

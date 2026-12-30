@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
 
-from conftest import make_sample_profile
+from conftest import make_sample_profile, populate_gtk4_sources
 from fakes import FakeSystemAdapter
 from theme_craft import __version__
 from theme_craft.cli.main import main
@@ -191,3 +192,106 @@ def test_delete_non_interactive_without_yes_refused(
     assert code == EXIT_VALIDATION_ERROR
     assert "必须显式指定 --yes" in capsys.readouterr().err
     assert store.exists("mac-light") is True
+
+
+def test_cli_export_and_import_dry_run_and_full_roundtrip(
+    tmp_path: Path,
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # C-10: CLI export -> import --dry-run (zero writes) -> import --id.
+    from theme_craft.models import Gtk4Mode
+
+    store = ProfileStore(app_paths)
+    store.create(make_sample_profile("mac-light", gtk4_mode=Gtk4Mode.COPY))
+    populate_gtk4_sources(store.profile_dir("mac-light"))
+    archive = tmp_path / "mac-light.utheme.zip"
+
+    code_exp = main(
+        ["export", "mac-light", str(archive), "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_exp == EXIT_OK
+    exp_payload = json.loads(capsys.readouterr().out)
+    assert exp_payload["ok"] is True
+    assert exp_payload["command"] == "export"
+    assert archive.is_file()
+
+    # Delete original, then verify import --dry-run performs zero writes.
+    store.delete("mac-light")
+    before_hash = tree_sha256(app_paths.data_dir)
+    code_dry = main(
+        ["import", str(archive), "--dry-run", "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_dry == EXIT_OK
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True
+    assert dry_payload["data"]["dry_run"] is True
+    assert dry_payload["data"]["is_safe"] is True
+    assert tree_sha256(app_paths.data_dir) == before_hash
+    assert store.exists("mac-light") is False
+
+    # Real import with --id rename.
+    code_imp = main(
+        ["import", str(archive), "--id", "mac-renamed", "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_imp == EXIT_OK
+    imp_payload = json.loads(capsys.readouterr().out)
+    assert imp_payload["ok"] is True
+    assert imp_payload["data"]["id"] == "mac-renamed"
+    assert imp_payload["data"]["renamed"] is True
+    assert store.exists("mac-renamed") is True
+
+
+def test_cli_import_blocks_unsafe_archive_and_locked_native(
+    tmp_path: Path,
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # C-11: CLI import rejects Zip Slip packages and ubuntu-native overwrites.
+    service.backup_native()
+    evil_zip = tmp_path / "evil.utheme.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../pwn.txt", "boom")
+
+    before_hash = tree_sha256(app_paths.data_dir)
+    code_dry = main(
+        ["import", str(evil_zip), "--dry-run", "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_dry == EXIT_VALIDATION_ERROR
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is False
+    assert dry_payload["data"]["is_safe"] is False
+    assert tree_sha256(app_paths.data_dir) == before_hash
+
+    code_real = main(
+        ["import", str(evil_zip), "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_real == EXIT_VALIDATION_ERROR
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["ok"] is False
+    assert err_payload["error"]["type"] == "UnsafePackageError"
+    assert tree_sha256(app_paths.data_dir) == before_hash
+
+    # Attempting to overwrite ubuntu-native via CLI import returns exit 3.
+    native_zip = tmp_path / "native.utheme.zip"
+    service.export_profile(NATIVE_PROFILE_ID, native_zip)
+    code_locked = main(
+        [
+            "import",
+            str(native_zip),
+            "--overwrite",
+            "--format",
+            "json",
+        ],
+        service_factory=lambda: service,
+    )
+    assert code_locked == EXIT_VALIDATION_ERROR
+    locked_payload = json.loads(capsys.readouterr().out)
+    assert locked_payload["error"]["type"] == "ProfileLockedError"
