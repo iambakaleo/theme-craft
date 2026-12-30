@@ -250,6 +250,15 @@ class FakeSystemAdapter:
         self._record_write("write_setting", key.key_id, value)
         self.settings[key.key_id] = value
 
+    def write_settings_batch(
+        self, items: Sequence[tuple[SettingKey, SettingValue]]
+    ) -> None:
+        """Write a batch of whitelisted keys into in-memory settings."""
+        for key, _value in items:
+            ensure_key_allowed(key)
+        for key, value in items:
+            self.write_setting(key, value)
+
     def reset_setting(self, key: SettingKey) -> None:
         """Reset ``key`` to ``None`` (unset) in memory."""
         ensure_key_allowed(key)

@@ -79,8 +79,8 @@ CURATED_SPECS: tuple[CuratedPackageSpec, ...] = (
             created_at=_FIXED_TIMESTAMP,
             updated_at=_FIXED_TIMESTAMP,
             appearance=AppearanceSettings(
-                gtk_theme="Yaru-blue",
-                icon_theme="Yaru-blue",
+                gtk_theme="Yaru",
+                icon_theme="Yaru",
                 cursor_theme="Yaru",
                 shell_theme="Yaru",
                 color_scheme=ColorScheme.PREFER_LIGHT,
@@ -110,7 +110,6 @@ CURATED_SPECS: tuple[CuratedPackageSpec, ...] = (
             ),
             extensions=(
                 "ubuntu-dock@ubuntu.com",
-                "user-theme@gnome-shell-extensions.gcampax.github.com",
                 "blur-my-shell@aunetx",
                 "rounded-window-corners@fxgn",
             ),

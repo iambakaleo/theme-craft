@@ -452,6 +452,32 @@ class ThemeSwitcher:
     # Execution
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _extension_dconf_dir(action: PlannedAction) -> str | None:
+        """Return the extension dconf directory for a write action."""
+        if action.kind is not ActionKind.WRITE_SETTING:
+            return None
+        key = APPEARANCE_KEYS_BY_ID[action.target]
+        if not key.dconf_path.startswith("/org/gnome/shell/extensions/"):
+            return None
+        return key.dconf_path.rsplit("/", 1)[0] + "/"
+
+    @classmethod
+    def _partition_actions(
+        cls, actions: tuple[PlannedAction, ...]
+    ) -> list[tuple[PlannedAction, ...]]:
+        """Group consecutive same-extension writes for atomic loading."""
+        groups: list[list[PlannedAction]] = []
+        prev_dir: str | None = None
+        for action in actions:
+            ext_dir = cls._extension_dconf_dir(action)
+            if ext_dir is not None and ext_dir == prev_dir:
+                groups[-1].append(action)
+            else:
+                groups.append([action])
+                prev_dir = ext_dir
+        return [tuple(group) for group in groups]
+
     def _execute(
         self, target: SwitchTarget, plan: SwitchPlan, previous: str | None
     ) -> SwitchReport:
@@ -460,11 +486,14 @@ class ThemeSwitcher:
         undo_stack: list[_Undo] = []
         step = "preflight"
         try:
-            for action in plan.actions:
-                step = action.kind.value
-                undo = self._handlers[action.kind](action, txn)
-                if undo is not None:
-                    undo_stack.append(undo)
+            for group in self._partition_actions(plan.actions):
+                step = group[0].kind.value
+                if len(group) > 1:
+                    self._do_write_settings_batch(group, txn, undo_stack)
+                else:
+                    undo = self._handlers[group[0].kind](group[0], txn)
+                    if undo is not None:
+                        undo_stack.append(undo)
         except Exception as error:  # noqa: BLE001 - converted below
             self._rollback(undo_stack, txn, step, error)
         extra = tuple(
@@ -600,6 +629,22 @@ class ThemeSwitcher:
             raise ValueError(f"写入 {action.target} 缺少目标值")
         self._adapter.write_setting(key, action.after)
         return self._setting_undo(key, action, txn)
+
+    def _do_write_settings_batch(
+        self,
+        actions: tuple[PlannedAction, ...],
+        txn: _Transaction,
+        undo_stack: list[_Undo],
+    ) -> None:
+        """Write a same-extension setting batch atomically."""
+        items: list[tuple[SettingKey, SettingValue]] = []
+        for action in actions:
+            key = APPEARANCE_KEYS_BY_ID[action.target]
+            if action.after is None:
+                raise ValueError(f"写入 {action.target} 缺少目标值")
+            items.append((key, action.after))
+            undo_stack.append(self._setting_undo(key, action, txn))
+        self._adapter.write_settings_batch(items)
 
     def _do_reset_setting(
         self, action: PlannedAction, txn: _Transaction

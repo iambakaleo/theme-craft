@@ -27,11 +27,14 @@ class CommandResult:
 class CommandRunner(Protocol):
     """Runs an argument vector without a shell."""
 
-    def run(self, argv: Sequence[str]) -> CommandResult:
+    def run(
+        self, argv: Sequence[str], *, input_text: str | None = None
+    ) -> CommandResult:
         """Execute ``argv`` and capture its output.
 
         Args:
             argv: Program name followed by its arguments.
+            input_text: Optional standard input text passed to the process.
 
         Returns:
             The captured result (non-zero exit codes do not raise).
@@ -62,6 +65,12 @@ class SystemAdapter(Protocol):
 
     def write_setting(self, key: SettingKey, value: SettingValue) -> None:
         """Write ``value`` to ``key``."""
+        ...
+
+    def write_settings_batch(
+        self, items: Sequence[tuple[SettingKey, SettingValue]]
+    ) -> None:
+        """Write multiple whitelisted keys atomically when possible."""
         ...
 
     def reset_setting(self, key: SettingKey) -> None:

@@ -22,11 +22,14 @@ class SubprocessRunner:
         """
         self._timeout = timeout
 
-    def run(self, argv: Sequence[str]) -> CommandResult:
+    def run(
+        self, argv: Sequence[str], *, input_text: str | None = None
+    ) -> CommandResult:
         """Execute ``argv`` without a shell and capture its output.
 
         Args:
             argv: Program name followed by its arguments.
+            input_text: Optional standard input text passed to the process.
 
         Returns:
             The captured result; non-zero exit codes do not raise.
@@ -40,6 +43,7 @@ class SubprocessRunner:
         try:
             completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
                 args,
+                input=input_text,
                 shell=False,
                 check=False,
                 capture_output=True,
