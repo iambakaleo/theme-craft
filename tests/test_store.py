@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import http.client
 import io
 import json
@@ -81,14 +82,20 @@ class _LocalHttpsBridgeHandler(urllib.request.HTTPSHandler):
         conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=5.0)
         selector = req.selector or "/"
         hdrs = {**dict(req.header_items()), "Connection": "close"}
-        conn.request(req.get_method(), selector, headers=hdrs)
-        response = conn.getresponse()
+        try:
+            conn.request(req.get_method(), selector, headers=hdrs)
+            response = conn.getresponse()
+        except OSError:
+            conn.close()
+            raise
+        if conn.sock is not None:
+            conn.sock.close()
+            conn.sock = None
         response.url = req.full_url  # type: ignore[attr-defined]
         response.msg = response.headers  # type: ignore[attr-defined]
         if response.status >= 300:
             response.read()
             response.close()
-            conn.close()
             return self.parent.error(  # type: ignore[no-any-return]
                 "http",
                 req,
@@ -421,7 +428,7 @@ def test_real_local_proxy_socket_receives_connect_and_redacts_errors(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"
             )
 
-    with socketserver.ThreadingTCPServer(
+    with socketserver.TCPServer(
         ("127.0.0.1", 0), _ProxyStubHandler
     ) as proxy_srv:
         proxy_port = int(proxy_srv.server_address[1])
@@ -447,6 +454,7 @@ def test_real_local_proxy_socket_receives_connect_and_redacts_errors(
         finally:
             proxy_srv.shutdown()
             worker.join(timeout=2.0)
+    gc.collect()
 
 
 def test_download_sha256_mismatch_oversize_and_non_https_interception(

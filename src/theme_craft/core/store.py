@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import http.client
 import json
 import logging
 import os
@@ -378,6 +379,44 @@ def build_proxy_handler(proxy_url: str = "") -> urllib.request.ProxyHandler:
     return urllib.request.ProxyHandler()
 
 
+class _ClosingTunnelHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection closing proxy-tunnel responses cleanly on 3.10."""
+
+    def _tunnel(self) -> None:
+        """Close proxy-tunnel ``HTTPResponse`` before returning or raising."""
+        orig_cls = self.response_class
+        responses: list[http.client.HTTPResponse] = []
+
+        def _track_response(
+            *args: object, **kwargs: object
+        ) -> http.client.HTTPResponse:
+            resp = orig_cls(*args, **kwargs)  # type: ignore[arg-type]
+            responses.append(resp)
+            return resp
+
+        self.response_class = _track_response  # type: ignore[assignment]
+        try:
+            super()._tunnel()
+        finally:
+            self.response_class = orig_cls
+            for resp in responses:
+                resp.close()
+
+
+class _ClosingTunnelHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPS handler using :class:`_ClosingTunnelHTTPSConnection`."""
+
+    def https_open(
+        self, req: urllib.request.Request
+    ) -> http.client.HTTPResponse:
+        """Open an HTTPS request with clean proxy-tunnel teardown."""
+        return self.do_open(
+            _ClosingTunnelHTTPSConnection,
+            req,
+            context=self._context,
+        )
+
+
 def build_store_opener(
     proxy_url: str = "",
     *,
@@ -406,7 +445,7 @@ def build_store_opener(
             if ssl_context is None
             else ssl_context
         )
-        handlers.append(urllib.request.HTTPSHandler(context=tls_ctx))
+        handlers.append(_ClosingTunnelHTTPSHandler(context=tls_ctx))
     handlers.extend(extra_handlers)
     return urllib.request.build_opener(*handlers)
 
