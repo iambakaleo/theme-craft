@@ -295,3 +295,148 @@ def test_cli_import_blocks_unsafe_archive_and_locked_native(
     assert code_locked == EXIT_VALIDATION_ERROR
     locked_payload = json.loads(capsys.readouterr().out)
     assert locked_payload["error"]["type"] == "ProfileLockedError"
+
+
+def test_cli_store_list_filter_dry_run_and_install_roundtrip(
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # C-12: CLI store list (--query/--tag) + store install (--dry-run & real).
+    code_list = main(
+        ["store", "list", "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_list == EXIT_OK
+    list_payload = json.loads(capsys.readouterr().out)
+    assert list_payload["ok"] is True
+    assert [t["id"] for t in list_payload["data"]["themes"]] == [
+        "macos-glass",
+        "win11-fluent",
+        "geek-dark",
+    ]
+    assert all(t["installed"] is False for t in list_payload["data"]["themes"])
+
+    code_tag = main(
+        ["--format", "json", "store", "list", "--tag", "dark"],
+        service_factory=lambda: service,
+    )
+    assert code_tag == EXIT_OK
+    tag_payload = json.loads(capsys.readouterr().out)
+    assert [t["id"] for t in tag_payload["data"]["themes"]] == ["geek-dark"]
+
+    code_text = main(
+        ["store", "list", "--query", "玻璃"],
+        service_factory=lambda: service,
+    )
+    assert code_text == EXIT_OK
+    text_out = capsys.readouterr().out
+    assert "macos-glass" in text_out and "macOS 玻璃风" in text_out
+    assert "geek-dark" not in text_out
+
+    # store install --dry-run makes zero filesystem writes in data_dir.
+    service.backup_native()
+    before_hash = tree_sha256(app_paths.data_dir)
+    code_dry = main(
+        ["store", "install", "macos-glass", "--dry-run", "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_dry == EXIT_OK
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True
+    assert dry_payload["data"]["dry_run"] is True
+    assert dry_payload["data"]["sha256_verified"] is True
+    assert dry_payload["data"]["is_safe"] is True
+    assert tree_sha256(app_paths.data_dir) == before_hash
+
+    # Real store install + renamed store install.
+    code_inst = main(
+        ["store", "install", "macos-glass", "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_inst == EXIT_OK
+    inst_payload = json.loads(capsys.readouterr().out)
+    assert inst_payload["ok"] is True
+    assert inst_payload["data"]["id"] == "macos-glass"
+
+    code_renamed = main(
+        ["store", "install", "win11-fluent", "--id", "my-win11"],
+        service_factory=lambda: service,
+    )
+    assert code_renamed == EXIT_OK
+    assert "my-win11" in capsys.readouterr().out
+
+    # Subsequent store list marks macos-glass as installed.
+    main(["store", "list"], service_factory=lambda: service)
+    after_list_text = capsys.readouterr().out
+    assert "[已安装]" in after_list_text
+
+
+def test_cli_store_config_proxy_redaction_clear_and_https_guard(
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # C-13: CLI store config validates schemes, redacts credentials & clears.
+    code_cfg = main(
+        [
+            "store",
+            "config",
+            "--proxy",
+            "http://bob:MyProxySecret77@127.0.0.1:7890",
+            "--format",
+            "json",
+        ],
+        service_factory=lambda: service,
+    )
+    assert code_cfg == EXIT_OK
+    raw_out = capsys.readouterr().out
+    assert "MyProxySecret77" not in raw_out
+    assert "bob" not in raw_out
+    cfg_payload = json.loads(raw_out)
+    assert cfg_payload["data"]["proxy_url"] == "http://***@127.0.0.1:7890"
+    assert cfg_payload["data"]["proxy_configured"] is True
+    assert app_paths.settings_file.is_file()
+
+    code_clear = main(
+        ["store", "config", "--clear-proxy", "--format", "json"],
+        service_factory=lambda: service,
+    )
+    assert code_clear == EXIT_OK
+    clear_payload = json.loads(capsys.readouterr().out)
+    assert clear_payload["data"]["proxy_url"] == ""
+    assert clear_payload["data"]["proxy_configured"] is False
+
+    # Plain HTTP remote catalog URL and non-HTTP(S) proxy are rejected (3).
+    code_http = main(
+        [
+            "store",
+            "config",
+            "--source",
+            "remote",
+            "--catalog-url",
+            "http://example.com/index.json",
+            "--format",
+            "json",
+        ],
+        service_factory=lambda: service,
+    )
+    assert code_http == EXIT_VALIDATION_ERROR
+    http_err = json.loads(capsys.readouterr().out)
+    assert http_err["ok"] is False
+    assert http_err["error"]["type"] == "ValidationError"
+
+    code_socks = main(
+        [
+            "store",
+            "config",
+            "--proxy",
+            "socks5://user:Secret99@127.0.0.1:1080",
+            "--format",
+            "json",
+        ],
+        service_factory=lambda: service,
+    )
+    assert code_socks == EXIT_VALIDATION_ERROR
+    socks_out = capsys.readouterr().out
+    assert "Secret99" not in socks_out

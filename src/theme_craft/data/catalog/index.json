@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-01-01T00:00:00+00:00",
+  "themes": [
+    {
+      "id": "macos-glass",
+      "name": "macOS 玻璃风",
+      "description": "窗口按钮移至左上角，搭配底部居中浮动 Dock、清爽浅色视觉与通透圆角毛玻璃观感。",
+      "author": "Theme Craft Community",
+      "version": "1.0.0",
+      "tags": [
+        "macos",
+        "light",
+        "glass",
+        "dock"
+      ],
+      "size_bytes": 1059,
+      "sha256": "5a156e202f0739ac11fe02a86bd51b28fd97e43f2508d20084a9a39b73821df7",
+      "download_url": "macos-glass.utheme.zip"
+    },
+    {
+      "id": "win11-fluent",
+      "name": "Win11 顺手风",
+      "description": "保留右上角经典窗口控制按钮，采用底部通栏任务栏面板、圆润清晰默认配色与分屏平铺布局。",
+      "author": "Theme Craft Community",
+      "version": "1.0.0",
+      "tags": [
+        "windows",
+        "fluent",
+        "light",
+        "panel"
+      ],
+      "size_bytes": 1056,
+      "sha256": "a46f5c98ac51927101926720aba77def40efd67e33b14708c80778f9edc6b563",
+      "download_url": "win11-fluent.utheme.zip"
+    },
+    {
+      "id": "geek-dark",
+      "name": "极客暗黑风",
+      "description": "专注编程与终端阅读的深色模式（Yaru-dark），搭配左侧紧凑自动隐藏 Dock、清晰等宽代码字体与无干扰极简界面。",
+      "author": "Theme Craft Community",
+      "version": "1.0.0",
+      "tags": [
+        "dark",
+        "geek",
+        "minimal",
+        "coding"
+      ],
+      "size_bytes": 1048,
+      "sha256": "7504898891a72d42cafa3de475a317b51f96d8db22238c0b7f1295f0b756c8d6",
+      "download_url": "geek-dark.utheme.zip"
+    }
+  ]
+}

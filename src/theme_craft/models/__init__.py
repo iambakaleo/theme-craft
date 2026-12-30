@@ -10,6 +10,7 @@ from theme_craft.models.enums import (
     OutputFormat,
     SettingBackend,
     Severity,
+    StoreSource,
     ThemeComponent,
     ValueType,
 )
@@ -45,10 +46,16 @@ from theme_craft.models.state import (
     RollbackSnapshot,
     StatusReport,
 )
+from theme_craft.models.store import (
+    AppSettings,
+    PreparedStoreInstall,
+    StoreItem,
+)
 
 __all__ = [
     "ALL_COMPONENTS",
     "ActionKind",
+    "AppSettings",
     "AppState",
     "AppearanceSettings",
     "ColorScheme",
@@ -70,6 +77,7 @@ __all__ = [
     "NativeBaseline",
     "OutputFormat",
     "PlannedAction",
+    "PreparedStoreInstall",
     "ProfileSummary",
     "RollbackSnapshot",
     "SettingBackend",
@@ -77,6 +85,8 @@ __all__ = [
     "SettingValue",
     "Severity",
     "StatusReport",
+    "StoreItem",
+    "StoreSource",
     "SwitchOptions",
     "SwitchPlan",
     "SwitchReport",

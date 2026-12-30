@@ -1,4 +1,4 @@
-"""'Import & Security' page: protection controls, baseline and red lines."""
+"""'Import & Security' page: protection, local import, store & HTTP proxy."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from gi.repository import Adw, Gtk  # noqa: E402
 
 from theme_craft.core.constants import NATIVE_PROFILE_ID  # noqa: E402
 from theme_craft.core.service import ThemeCraftService  # noqa: E402
+from theme_craft.errors import ThemeCraftError  # noqa: E402
 from theme_craft.models import (  # noqa: E402
     ImportInspectionReport,
     NativeBaseline,
+    StoreSource,
     SwitchOptions,
     SwitchReport,
 )
@@ -24,11 +26,15 @@ from theme_craft.ui.dialogs import (  # noqa: E402
     present_confirm_dialog,
     present_import_preflight_dialog,
 )
-from theme_craft.ui.presenters import build_import_security_view  # noqa: E402
+from theme_craft.ui.presenters import (  # noqa: E402
+    build_import_security_view,
+    build_store_settings_view,
+    validate_store_settings_form,
+)
 
 
 class _ImportSecurityPageController:
-    """Manage safety switches, baseline backup and emergency restore."""
+    """Manage safety switches, baseline, local import and store proxy form."""
 
     def __init__(
         self,
@@ -38,6 +44,7 @@ class _ImportSecurityPageController:
         """Build the ``Adw.PreferencesPage`` sections."""
         self._service = service
         self._ctx = ctx
+        self._syncing_settings = False
         self.page = Adw.PreferencesPage()
 
         initial_guard = ctx.auto_rollback_enabled if ctx is not None else True
@@ -62,14 +69,45 @@ class _ImportSecurityPageController:
             valign=Gtk.Align.CENTER,
         )
 
+        self._source_row = Adw.ComboRow(
+            title="主题商店目录来源",
+            subtitle="内置精选目录支持离线浏览安装；远程目录仅允许 https://",
+            model=Gtk.StringList.new(
+                ["内置精选目录（离线可用）", "远程自定义 HTTPS 仓库"]
+            ),
+        )
+        self._catalog_url_row = Adw.EntryRow(
+            title="远程目录 URL（仅限 https://，如 https://.../index.json）"
+        )
+        self._proxy_url_row = Adw.EntryRow(
+            title="HTTP 代理地址（可选，如 http://127.0.0.1:7890）"
+        )
+        self._proxy_url_row.set_tooltip_text(
+            "示例：http://127.0.0.1:7890；留空则使用系统默认网络环境"
+        )
+        self._store_status_row = Adw.ActionRow(
+            title="商店与代理当前状态",
+        )
+        self._store_status_row.set_use_markup(False)
+        self._clear_proxy_btn = Gtk.Button(
+            label="清除代理",
+            valign=Gtk.Align.CENTER,
+        )
+        self._save_settings_btn = Gtk.Button(
+            label="保存设置",
+            valign=Gtk.Align.CENTER,
+        )
+        self._save_settings_btn.add_css_class("suggested-action")
+
         self._assemble()
         if self._ctx is not None:
             self._ctx.register_refresh(self.refresh)
             self._ctx.runner.subscribe_busy(self._on_busy_changed)
+        self._load_settings_into_form()
         self.refresh()
 
     def _assemble(self) -> None:
-        """Construct protection, phase-two placeholder and red-line groups."""
+        """Construct protection, import, store/proxy and red-line groups."""
         view = build_import_security_view(self._service)
 
         guard_group = Adw.PreferencesGroup(
@@ -96,13 +134,14 @@ class _ImportSecurityPageController:
         self.page.add(guard_group)
 
         self.page.add(self._build_import_group())
+        self.page.add(self._build_store_network_group())
         self.page.add(self._build_red_lines_group(view.red_lines))
         self.page.add(self._build_extensions_group(view.managed_extensions))
 
     def _build_import_group(self) -> Adw.PreferencesGroup:
-        """Build the active ``.utheme.zip`` import and proxy settings group."""
+        """Build the local ``.utheme.zip`` archive preflight & import group."""
         group = Adw.PreferencesGroup(
-            title="本地主题包导入与网络代理",
+            title="本地主题包导入",
             description="先执行只读安全扫描与扩展兼容性预检，通过后再原子导入。",
         )
         import_row = Adw.ActionRow(
@@ -113,20 +152,32 @@ class _ImportSecurityPageController:
         self._import_btn.connect("clicked", self._on_import_clicked)
         import_row.add_suffix(self._import_btn)
         group.add(import_row)
+        return group
 
-        proxy_row = Adw.ActionRow(
-            title="在线主题商店网络与代理设置",
-            subtitle="仅用于主题商店 HTTPS 下载，绝不修改系统全局网络代理",
+    def _build_store_network_group(self) -> Adw.PreferencesGroup:
+        """Build the store source and HTTP proxy configuration group."""
+        group = Adw.PreferencesGroup(
+            title="商店来源与网络代理",
+            description=(
+                "仅作用于 Theme Craft 主题商店 HTTPS 请求，"
+                "绝不修改 Ubuntu 系统全局网络代理（如 http://127.0.0.1:7890）。"
+            ),
         )
-        proxy_row.set_use_markup(False)
-        proxy_badge = Gtk.Label(
-            label="商店阶段开放",
-            valign=Gtk.Align.CENTER,
+        self._source_row.connect(
+            "notify::selected", self._on_source_combo_changed
         )
-        proxy_badge.add_css_class("caption")
-        proxy_badge.add_css_class("dim-label")
-        proxy_row.add_suffix(proxy_badge)
-        group.add(proxy_row)
+        self._clear_proxy_btn.connect("clicked", self._on_clear_proxy_clicked)
+        self._save_settings_btn.connect(
+            "clicked", self._on_save_settings_clicked
+        )
+
+        self._store_status_row.add_suffix(self._clear_proxy_btn)
+        self._store_status_row.add_suffix(self._save_settings_btn)
+
+        group.add(self._source_row)
+        group.add(self._catalog_url_row)
+        group.add(self._proxy_url_row)
+        group.add(self._store_status_row)
         return group
 
     @staticmethod
@@ -161,8 +212,20 @@ class _ImportSecurityPageController:
         group.add(expander)
         return group
 
+    def _load_settings_into_form(self) -> None:
+        """Populate store source, catalog URL and proxy entries from disk."""
+        settings_vm = build_store_settings_view(self._service)
+        self._syncing_settings = True
+        try:
+            self._source_row.set_selected(settings_vm.source_index)
+            self._catalog_url_row.set_text(settings_vm.catalog_url)
+            self._proxy_url_row.set_text(settings_vm.proxy_url)
+            self._store_status_row.set_subtitle(settings_vm.status_summary)
+        finally:
+            self._syncing_settings = False
+
     def refresh(self) -> None:
-        """Refresh baseline availability and button sensitivity."""
+        """Refresh baseline availability, store status summary and buttons."""
         view = build_import_security_view(self._service)
         if view.has_baseline:
             self._baseline_row.set_subtitle(
@@ -174,8 +237,63 @@ class _ImportSecurityPageController:
                 "尚未备份原生基线，建议首次切换主题前立即备份锁定"
             )
             self._baseline_btn.set_label("备份原生基线")
+
+        settings_vm = build_store_settings_view(self._service)
+        self._store_status_row.set_subtitle(settings_vm.status_summary)
         is_busy = self._ctx.runner.is_busy if self._ctx is not None else False
         self._sync_sensitivity(is_busy)
+
+    def _selected_source_mode(self) -> StoreSource:
+        """Map ComboRow selection index to :class:`StoreSource`."""
+        if int(self._source_row.get_selected()) == 1:
+            return StoreSource.REMOTE
+        return StoreSource.BUILTIN
+
+    def _on_source_combo_changed(
+        self, _row: Adw.ComboRow, _pspec: object
+    ) -> None:
+        """Sync URL entry sensitivity when switching builtin vs remote."""
+        if self._syncing_settings:
+            return
+        is_busy = self._ctx.runner.is_busy if self._ctx is not None else False
+        self._sync_sensitivity(is_busy)
+
+    def _on_save_settings_clicked(self, _button: Gtk.Button) -> None:
+        """Validate form fields, persist settings and refresh Theme Store."""
+        if self._ctx is None:
+            return
+        try:
+            request = validate_store_settings_form(
+                self._selected_source_mode(),
+                self._catalog_url_row.get_text(),
+                self._proxy_url_row.get_text(),
+            )
+            self._ctx.service.update_settings(
+                store_source=request.store_source,
+                catalog_url=request.catalog_url,
+                proxy_url=request.proxy_url,
+            )
+        except ThemeCraftError as error:
+            self._ctx.show_error(error)
+            return
+
+        self._load_settings_into_form()
+        self._ctx.refresh_all()
+        self._ctx.show_toast("已保存商店来源与网络代理设置")
+
+    def _on_clear_proxy_clicked(self, _button: Gtk.Button) -> None:
+        """Clear persisted HTTP proxy URL and refresh Theme Store."""
+        if self._ctx is None:
+            return
+        try:
+            self._ctx.service.update_settings(clear_proxy=True)
+        except ThemeCraftError as error:
+            self._ctx.show_error(error)
+            return
+
+        self._proxy_url_row.set_text("")
+        self._ctx.refresh_all()
+        self._ctx.show_toast("已清除 HTTP 代理配置，恢复使用系统默认网络")
 
     def _on_guard_switch_toggled(
         self, switch_row: Adw.SwitchRow, _pspec: object
@@ -301,6 +419,11 @@ class _ImportSecurityPageController:
         self._baseline_btn.set_sensitive(allowed)
         self._emergency_btn.set_sensitive(allowed)
         self._import_btn.set_sensitive(allowed)
+        self._source_row.set_sensitive(allowed)
+        self._catalog_url_row.set_sensitive(allowed)
+        self._proxy_url_row.set_sensitive(allowed)
+        self._clear_proxy_btn.set_sensitive(allowed)
+        self._save_settings_btn.set_sensitive(allowed)
 
 
 def build_import_security_page(

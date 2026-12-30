@@ -44,11 +44,6 @@ class MainWindow(Adw.ApplicationWindow):
             default_width=880,
             default_height=640,
         )
-        provider = (
-            store_provider
-            if store_provider is not None
-            else service.store_provider
-        )
 
         self._toast_overlay = Adw.ToastOverlay()
         self._busy_banner = Adw.Banner(revealed=False)
@@ -67,7 +62,9 @@ class MainWindow(Adw.ApplicationWindow):
             "preferences-desktop-appearance-symbolic",
         )
         stack.add_titled_with_icon(
-            build_theme_store_page(provider),
+            build_theme_store_page(
+                store_provider, service=service, ctx=self._ctx
+            ),
             "theme-store",
             "主题商店",
             "system-software-install-symbolic",

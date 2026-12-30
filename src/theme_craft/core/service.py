@@ -9,6 +9,7 @@ adapter.
 from __future__ import annotations
 
 import shutil
+import tempfile
 from pathlib import Path
 
 from theme_craft.adapters.base import SystemAdapter
@@ -34,8 +35,13 @@ from theme_craft.core.settings_map import (
     drop_invalid_wallpaper,
     layout_from_values,
 )
+from theme_craft.core.settings_store import SettingsStore
 from theme_craft.core.state_store import StateStore
-from theme_craft.core.store_api import NullStoreProvider, ThemeStoreProvider
+from theme_craft.core.store import BuiltinStoreProvider, HttpStoreProvider
+from theme_craft.core.store_api import (
+    ProgressCallback,
+    ThemeStoreProvider,
+)
 from theme_craft.core.switcher import ThemeSwitcher
 from theme_craft.core.validation import require_valid_profile_id
 from theme_craft.errors import (
@@ -44,7 +50,7 @@ from theme_craft.errors import (
     ManifestError,
     ProfileNotFoundError,
 )
-from theme_craft.models.enums import Gtk4Mode
+from theme_craft.models.enums import Gtk4Mode, StoreSource
 from theme_craft.models.extension import ExtensionStatus, ManagedExtension
 from theme_craft.models.options import SwitchOptions
 from theme_craft.models.packaging import (
@@ -59,6 +65,11 @@ from theme_craft.models.state import (
     Gtk4Entry,
     NativeBaseline,
     StatusReport,
+)
+from theme_craft.models.store import (
+    AppSettings,
+    PreparedStoreInstall,
+    StoreItem,
 )
 
 
@@ -98,7 +109,8 @@ class ThemeCraftService:
             store=self._profiles,
             gtk4=self._gtk4,
         )
-        self._store_provider = store_provider or NullStoreProvider()
+        self._settings = SettingsStore(paths)
+        self._custom_store_provider = store_provider
 
     @classmethod
     def create_default(cls) -> ThemeCraftService:
@@ -118,8 +130,16 @@ class ThemeCraftService:
 
     @property
     def store_provider(self) -> ThemeStoreProvider:
-        """Online store provider (a placeholder in phase one)."""
-        return self._store_provider
+        """Active theme store provider (injected or resolved from settings)."""
+        if self._custom_store_provider is not None:
+            return self._custom_store_provider
+        settings = self._settings.load()
+        if settings.store_source is StoreSource.REMOTE:
+            return HttpStoreProvider(
+                catalog_url=settings.catalog_url,
+                proxy_url=settings.proxy_url,
+            )
+        return BuiltinStoreProvider()
 
     @staticmethod
     def safety_red_lines() -> tuple[str, ...]:
@@ -432,3 +452,153 @@ class ThemeCraftService:
             target_id=target_id,
             overwrite=overwrite,
         )
+
+    # -- settings and online/builtin theme store -----------------------------
+
+    def get_settings(self) -> AppSettings:
+        """Return persisted store source, catalog URL and HTTP proxy settings.
+
+        Returns:
+            Current :class:`AppSettings` (defaults when not yet configured).
+        """
+        return self._settings.load()
+
+    def update_settings(
+        self,
+        *,
+        store_source: StoreSource | str | None = None,
+        catalog_url: str | None = None,
+        proxy_url: str | None = None,
+        clear_proxy: bool = False,
+    ) -> AppSettings:
+        """Validate and persist store source, catalog URL and proxy settings.
+
+        Args:
+            store_source: ``builtin`` or ``remote`` catalog mode.
+            catalog_url: Custom remote ``https://`` ``index.json`` URL.
+            proxy_url: Optional ``http://`` or ``https://`` proxy URL.
+            clear_proxy: Clear the configured proxy URL when ``True``.
+
+        Returns:
+            Persisted :class:`AppSettings`.
+        """
+        with exclusive_lock(self._paths.lock_file):
+            return self._settings.update(
+                store_source=store_source,
+                catalog_url=catalog_url,
+                proxy_url=proxy_url,
+                clear_proxy=clear_proxy,
+            )
+
+    def list_store_themes(
+        self,
+        query: str = "",
+        *,
+        tag: str | None = None,
+    ) -> tuple[StoreItem, ...]:
+        """List theme store catalog items filtered by ``query`` and ``tag``.
+
+        Args:
+            query: Optional keyword search query.
+            tag: Optional style tag filter.
+
+        Returns:
+            Tuple of matching :class:`StoreItem` records.
+        """
+        return tuple(self.store_provider.search(query, tag=tag))
+
+    def prepare_store_install(
+        self,
+        theme_id: str,
+        *,
+        target_id: str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> PreparedStoreInstall:
+        """Download, SHA-256-verify and preflight-scan a store theme package.
+
+        The caller is responsible for calling :meth:`cleanup_prepared_install`
+        once finished with the returned temporary archive.
+
+        Args:
+            theme_id: Store catalog item identifier.
+            target_id: Optional destination profile identifier override.
+            on_progress: Optional download progress callback.
+
+        Returns:
+            :class:`PreparedStoreInstall` carrying the temporary archive path
+            and read-only :class:`ImportInspectionReport`.
+        """
+        require_valid_profile_id(theme_id)
+        if target_id is not None:
+            require_valid_profile_id(target_id)
+        provider = self.store_provider
+        item = provider.fetch_details(theme_id)
+        temp_dir = Path(tempfile.mkdtemp(prefix="theme-craft-store-"))
+        try:
+            archive_path = provider.download(
+                theme_id, temp_dir, on_progress=on_progress
+            )
+            inspection = self._packager.inspect_package(
+                archive_path, target_id=target_id
+            )
+            return PreparedStoreInstall(
+                item=item,
+                archive_path=archive_path,
+                inspection=inspection,
+            )
+        except BaseException:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+
+    @staticmethod
+    def cleanup_prepared_install(
+        prepared: PreparedStoreInstall | Path,
+    ) -> None:
+        """Remove temporary files created by :meth:`prepare_store_install`.
+
+        Args:
+            prepared: :class:`PreparedStoreInstall` or archive ``Path``.
+        """
+        archive_path = (
+            prepared.archive_path
+            if isinstance(prepared, PreparedStoreInstall)
+            else prepared
+        )
+        archive_path.unlink(missing_ok=True)
+        parent = archive_path.parent
+        if parent.name.startswith("theme-craft-store-"):
+            shutil.rmtree(parent, ignore_errors=True)
+
+    def install_store_theme(
+        self,
+        theme_id: str,
+        *,
+        target_id: str | None = None,
+        overwrite: bool = False,
+        on_progress: ProgressCallback | None = None,
+    ) -> ImportReport:
+        """Download, SHA-256-verify, preflight and atomically import a theme.
+
+        Temporary downloaded files are always removed upon completion or on
+        any validation/import error.
+
+        Args:
+            theme_id: Store catalog item identifier.
+            target_id: Optional destination profile identifier override.
+            overwrite: Replace an existing unlocked profile when ``True``.
+            on_progress: Optional download progress callback.
+
+        Returns:
+            Structured :class:`ImportReport` for the installed profile.
+        """
+        prepared = self.prepare_store_install(
+            theme_id, target_id=target_id, on_progress=on_progress
+        )
+        try:
+            return self._packager.import_package(
+                prepared.archive_path,
+                target_id=target_id,
+                overwrite=overwrite,
+            )
+        finally:
+            self.cleanup_prepared_install(prepared)

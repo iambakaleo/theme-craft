@@ -143,3 +143,27 @@ class CommandFailedError(AdapterError):
 
 class CommandTimeoutError(AdapterError):
     """A system command did not finish within the timeout."""
+
+
+class StoreError(ThemeCraftError):
+    """Base class for theme store, catalog and download failures."""
+
+
+class StoreUnavailableError(StoreError):
+    """The configured theme store provider is not available."""
+
+
+class CatalogError(StoreError):
+    """Fetching, parsing or validating a store ``index.json`` failed."""
+
+
+class StoreItemNotFoundError(StoreError):
+    """The requested theme id is not present in the store catalog."""
+
+
+class DownloadError(StoreError):
+    """Downloading a theme package failed or exceeded safety bounds."""
+
+
+class ChecksumMismatchError(DownloadError):
+    """Downloaded archive SHA-256 digest mismatched the expected checksum."""

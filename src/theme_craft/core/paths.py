@@ -18,6 +18,7 @@ from theme_craft.core.constants import (
     PROFILES_DIR_NAME,
     ROLLBACK_DIR_NAME,
     ROLLBACK_FILE_NAME,
+    SETTINGS_FILE_NAME,
     STATE_FILE_NAME,
     TXN_DIR_NAME,
 )
@@ -99,6 +100,11 @@ class AppPaths:
     def profiles_dir(self) -> Path:
         """Directory holding one sub-directory per profile."""
         return self.data_dir / PROFILES_DIR_NAME
+
+    @property
+    def settings_file(self) -> Path:
+        """Path of ``settings.json`` stored inside ``data_dir``."""
+        return self.data_dir / SETTINGS_FILE_NAME
 
     @property
     def state_file(self) -> Path:
