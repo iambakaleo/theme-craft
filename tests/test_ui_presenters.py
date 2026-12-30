@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,11 +14,41 @@ from theme_craft.core.paths import AppPaths
 from theme_craft.core.profile_store import ProfileStore
 from theme_craft.core.service import ThemeCraftService
 from theme_craft.core.store_api import NullStoreProvider, StoreUnavailableError
+from theme_craft.errors import (
+    AdapterError,
+    BaselineExistsError,
+    BaselineMissingError,
+    CommandFailedError,
+    CommandNotFoundError,
+    CommandTimeoutError,
+    Gtk4ConflictError,
+    InvalidProfileIdError,
+    ManifestError,
+    NoSnapshotError,
+    ProfileExistsError,
+    ProfileLockedError,
+    ProfileNotFoundError,
+    RollbackFailedError,
+    SafetyViolationError,
+    SwitchFailedError,
+    SwitchInProgressError,
+    ThemeCraftError,
+    ValidationError,
+)
+from theme_craft.models import ALL_COMPONENTS, ThemeComponent
 from theme_craft.ui.presenters import (
+    ProfileRowViewModel,
     build_import_security_view,
     build_my_profiles_view,
     build_profile_rows,
     build_store_view,
+    build_switch_options,
+    ensure_profile_deletable,
+    format_error_feedback,
+    list_component_choices,
+    prepare_delete_profile,
+    summarize_selected_components,
+    validate_save_profile_form,
 )
 
 
@@ -37,8 +68,11 @@ def test_build_profile_rows_orders_native_first_with_badges(
         "alpha-light",
     ]
     assert rows[0].is_locked is True
+    assert rows[0].can_delete is False
+    assert rows[0].can_apply is True
     assert rows[0].badges == ("锁定",)
     assert rows[1].is_active is True
+    assert rows[1].can_delete is True
     assert rows[1].badges == ("当前",)
 
     full_view = build_my_profiles_view(service)
@@ -75,13 +109,221 @@ def test_null_store_provider_and_store_security_views(
     assert "即将推出" in store_view.placeholder.title
 
     security_view = build_import_security_view(service)
+    assert security_view.has_baseline is False
     assert len(security_view.red_lines) == 7
     assert len(security_view.managed_extensions) == 12
 
+    service.backup_native()
+    updated_security = build_import_security_view(service)
+    assert updated_security.has_baseline is True
+
+
+def test_component_selection_options_and_empty_rejection() -> None:
+    choices = list_component_choices()
+    assert {item.component for item in choices} == ALL_COMPONENTS
+    assert len(choices) == 7
+
+    all_opts = build_switch_options(item.component for item in choices)
+    assert all_opts.components == ALL_COMPONENTS
+    assert all_opts.dry_run is False
+    assert "全部组件" in summarize_selected_components(ALL_COMPONENTS)
+
+    subset = (ThemeComponent.ICONS, ThemeComponent.WALLPAPER)
+    sub_opts = build_switch_options(subset)
+    assert sub_opts.components == frozenset(subset)
+    sub_text = summarize_selected_components(subset)
+    assert "图标主题" in sub_text
+    assert "桌面壁纸" in sub_text
+    assert "2/7" in sub_text
+
+    with pytest.raises(ValidationError, match="至少勾选一项"):
+        build_switch_options(())
+    assert "未勾选" in summarize_selected_components(())
+
+
+def test_validate_save_profile_form_covers_rules_and_collisions(
+    app_paths: AppPaths, service: ThemeCraftService
+) -> None:
+    ProfileStore(app_paths).create(
+        make_sample_profile("custom-one", name="Custom One")
+    )
+    service.backup_native()
+    rows = build_profile_rows(service)
+
+    created = validate_save_profile_form(
+        "  nord-theme ",
+        "  Nord 主题  ",
+        " 清爽深色 ",
+        update=False,
+        existing_profiles=rows,
+    )
+    assert created.profile_id == "nord-theme"
+    assert created.name == "Nord 主题"
+    assert created.description == "清爽深色"
+    assert created.update is False
+
+    updated = validate_save_profile_form(
+        "custom-one",
+        "Custom One V2",
+        update=True,
+        existing_profiles=rows,
+    )
+    assert updated.profile_id == "custom-one"
+    assert updated.update is True
+
+    for bad_id in ("", "   ", "-leading", "trailing-", "Upper", "../escape"):
+        with pytest.raises(InvalidProfileIdError):
+            validate_save_profile_form(bad_id, "Valid Name")
+
+    # Locked profile cannot be created or updated under any setting.
+    with pytest.raises(ProfileLockedError):
+        validate_save_profile_form(NATIVE_PROFILE_ID, "Native Copy")
+    with pytest.raises(ProfileLockedError):
+        validate_save_profile_form(
+            NATIVE_PROFILE_ID,
+            "Native Overwrite",
+            update=True,
+            existing_profiles=rows,
+        )
+
+    # Collision checks when update flag mismatches existing profiles.
+    with pytest.raises(ProfileExistsError):
+        validate_save_profile_form(
+            "custom-one",
+            "Duplicate",
+            update=False,
+            existing_profiles=rows,
+        )
+    with pytest.raises(ProfileNotFoundError):
+        validate_save_profile_form(
+            "missing-id",
+            "Missing",
+            update=True,
+            existing_profiles=rows,
+        )
+
+    # Name and description validation.
+    with pytest.raises(ValidationError, match="方案名称不能为空"):
+        validate_save_profile_form("fresh-id", "   ")
+    with pytest.raises(ValidationError, match="控制字符"):
+        validate_save_profile_form("fresh-id", "Bad\nName")
+    with pytest.raises(ValidationError, match="超过"):
+        validate_save_profile_form("fresh-id", "x" * 1025)
+
+
+def test_delete_protection_forbids_locked_and_warns_for_active(
+    app_paths: AppPaths, service: ThemeCraftService
+) -> None:
+    store = ProfileStore(app_paths)
+    store.create(make_sample_profile("active-theme", name="Active Theme"))
+    store.create(make_sample_profile("idle-theme", name="Idle Theme"))
+    service.backup_native()
+    service.apply_profile("active-theme")
+
+    rows = {row.profile_id: row for row in build_profile_rows(service)}
+
+    with pytest.raises(ProfileLockedError):
+        ensure_profile_deletable(NATIVE_PROFILE_ID, is_locked=False)
+    with pytest.raises(ProfileLockedError):
+        prepare_delete_profile(rows[NATIVE_PROFILE_ID])
+
+    forged_locked = ProfileRowViewModel(
+        profile_id="locked-custom",
+        title="Locked Custom",
+        subtitle="ID: locked-custom",
+        badges=("锁定",),
+        is_active=False,
+        is_locked=True,
+        is_valid=True,
+        can_apply=True,
+        can_delete=False,
+    )
+    with pytest.raises(ProfileLockedError):
+        prepare_delete_profile(forged_locked)
+
+    active_confirm = prepare_delete_profile(rows["active-theme"])
+    assert active_confirm.will_revert_to_native is True
+    assert NATIVE_PROFILE_ID in active_confirm.body
+
+    idle_confirm = prepare_delete_profile(rows["idle-theme"])
+    assert idle_confirm.will_revert_to_native is False
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_keyword"),
+    [
+        (Gtk4ConflictError("gtk.css 已存在"), "GTK4"),
+        (SwitchFailedError("install-gtk4", "写入冲突"), "install-gtk4"),
+        (
+            RollbackFailedError(
+                "write-setting",
+                RuntimeError("写入失败"),
+                [OSError("恢复失败")],
+            ),
+            "write-setting",
+        ),
+        (ProfileLockedError("ubuntu-native 已锁定"), "锁定"),
+        (BaselineMissingError("未备份"), "原生基线"),
+        (BaselineExistsError("已存在"), "原生基线"),
+        (SwitchInProgressError("锁占用"), "任务"),
+        (NoSnapshotError("无快照"), "快照"),
+        (ProfileExistsError("重复"), "已存在"),
+        (ProfileNotFoundError("缺失"), "未找到"),
+        (InvalidProfileIdError("bad id"), "ID"),
+        (ManifestError("bad json"), "清单"),
+        (ValidationError("请至少勾选一项组件"), "至少勾选一项"),
+        (SafetyViolationError("越界"), "安全"),
+        (CommandTimeoutError("超时"), "超时"),
+        (CommandNotFoundError("无 gsettings"), "工具"),
+        (CommandFailedError(["gsettings", "set"], 1, "error"), "命令"),
+        (AdapterError("dbus error"), "桌面环境"),
+        (ThemeCraftError("通用错误"), "通用错误"),
+        (RuntimeError("unexpected"), "unexpected"),
+    ],
+)
+def test_format_error_feedback_maps_errors_to_friendly_chinese(
+    error: BaseException, expected_keyword: str
+) -> None:
+    feedback = format_error_feedback(error)
+    assert feedback.title
+    assert feedback.detail
+    assert feedback.toast
+    combined = f"{feedback.title} {feedback.detail} {feedback.toast}"
+    assert expected_keyword in combined
+
+
+def test_headless_import_succeeds_without_gi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_prefixes = (
+        "theme_craft.ui",
+        "theme_craft.cli",
+    )
+    for mod_name in [
+        name for name in list(sys.modules) if name.startswith(target_prefixes)
+    ]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    monkeypatch.setitem(sys.modules, "gi", None)
+    monkeypatch.setitem(sys.modules, "gi.repository", None)
+
+    countdown_mod = importlib.import_module("theme_craft.ui.countdown")
+    runner_mod = importlib.import_module("theme_craft.ui.async_runner")
+    presenters_mod = importlib.import_module("theme_craft.ui.presenters")
+    ui_pkg = importlib.import_module("theme_craft.ui")
+    cli_mod = importlib.import_module("theme_craft.cli.main")
+
+    ctrl = countdown_mod.RollbackCountdownController(total_seconds=3)
+    assert ctrl.start("demo").remaining_seconds == 3
+    assert hasattr(runner_mod, "BackgroundTaskRunner")
+    assert len(presenters_mod.list_component_choices()) == 7
+    assert hasattr(ui_pkg, "run_gui")
+    assert cli_mod.build_parser() is not None
+
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning:gi.*")
-def test_ui_window_imports_without_display_connection() -> None:
-    # U-04: Auto-skip without gi/GTK4/Adw; import module without window.
+def test_ui_window_and_pages_import_without_display_connection() -> None:
+    # U-04: Auto-skip without gi/GTK4/Adw; import UI modules without display.
     gi = pytest.importorskip("gi")
     try:
         gi.require_version("Gtk", "4.0")
@@ -89,5 +331,12 @@ def test_ui_window_imports_without_display_connection() -> None:
     except ValueError as exc:
         pytest.skip(f"GTK4/Libadwaita typelibs not installed: {exc}")
 
-    window_module = importlib.import_module("theme_craft.ui.window")
-    assert hasattr(window_module, "MainWindow")
+    for mod_path in (
+        "theme_craft.ui.context",
+        "theme_craft.ui.dialogs",
+        "theme_craft.ui.pages.my_profiles",
+        "theme_craft.ui.pages.import_security",
+        "theme_craft.ui.window",
+    ):
+        imported = importlib.import_module(mod_path)
+        assert imported is not None

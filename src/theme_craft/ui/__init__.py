@@ -1,8 +1,8 @@
 """GTK 4 / Libadwaita 1 user interface package for Theme Craft.
 
 ``gi`` is never imported at package import time so that headless
-environments without PyGObject can safely import :mod:`theme_craft.ui`
-and :mod:`theme_craft.ui.presenters`.
+environments without PyGObject can safely import :mod:`theme_craft.ui`,
+:mod:`theme_craft.ui.countdown`, and :mod:`theme_craft.ui.presenters`.
 """
 
 from __future__ import annotations
@@ -10,29 +10,65 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from theme_craft.core.service import ThemeCraftService
+from theme_craft.ui.countdown import (
+    DEFAULT_ROLLBACK_SECONDS,
+    CountdownPhase,
+    CountdownSnapshot,
+    RollbackCountdownController,
+    should_prompt_rollback,
+)
 from theme_craft.ui.presenters import (
+    COMPONENT_CHOICES,
+    ComponentChoiceViewModel,
+    DeleteConfirmationViewModel,
     EmptyStateViewModel,
+    ErrorFeedback,
     ImportSecurityViewModel,
     MyProfilesViewModel,
     ProfileRowViewModel,
+    SaveProfileRequest,
     StorePageViewModel,
     build_import_security_view,
     build_my_profiles_view,
     build_profile_rows,
     build_store_view,
+    build_switch_options,
+    ensure_profile_deletable,
+    format_error_feedback,
+    list_component_choices,
+    prepare_delete_profile,
+    summarize_selected_components,
+    validate_save_profile_form,
 )
 
 __all__ = [
+    "COMPONENT_CHOICES",
+    "DEFAULT_ROLLBACK_SECONDS",
+    "ComponentChoiceViewModel",
+    "CountdownPhase",
+    "CountdownSnapshot",
+    "DeleteConfirmationViewModel",
     "EmptyStateViewModel",
+    "ErrorFeedback",
     "ImportSecurityViewModel",
     "MyProfilesViewModel",
     "ProfileRowViewModel",
+    "RollbackCountdownController",
+    "SaveProfileRequest",
     "StorePageViewModel",
     "build_import_security_view",
     "build_my_profiles_view",
     "build_profile_rows",
     "build_store_view",
+    "build_switch_options",
+    "ensure_profile_deletable",
+    "format_error_feedback",
+    "list_component_choices",
+    "prepare_delete_profile",
     "run_gui",
+    "should_prompt_rollback",
+    "summarize_selected_components",
+    "validate_save_profile_form",
 ]
 
 

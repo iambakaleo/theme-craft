@@ -243,6 +243,29 @@ def test_ast_scan_no_bare_except_in_src() -> None:
         assert bare == [], f"Bare except in {path}: lines {bare}"
 
 
+def _assert_presentation_imports_safe(layer: str, path: Path) -> None:
+    """Ensure CLI and UI modules obey adapter, core and lazy-gi boundaries."""
+    pure_ui_modules = {
+        "__init__.py",
+        "async_runner.py",
+        "countdown.py",
+        "presenters.py",
+    }
+    allowed_core = {
+        "theme_craft.core.constants",
+        "theme_craft.core.service",
+        "theme_craft.core.store_api",
+    }
+    mods = _imported_modules(ast.parse(path.read_text(encoding="utf-8")))
+    assert not any(m.startswith("theme_craft.adapters") for m in mods), (
+        f"{path} must not import adapters"
+    )
+    core_mods = {m for m in mods if m.startswith("theme_craft.core")}
+    assert core_mods <= allowed_core, f"{path} imports internal core: {mods}"
+    if layer == "cli" or path.name in pure_ui_modules:
+        assert "gi" not in mods and "gi.repository" not in mods
+
+
 def test_unidirectional_layer_dependencies_and_lazy_gi_import() -> None:
     # AGENTS.md §1: Enforce unidirectional imports and lazy gi boundary.
     errors_imports = _imported_modules(
@@ -261,11 +284,4 @@ def test_unidirectional_layer_dependencies_and_lazy_gi_import() -> None:
 
     for layer in ("cli", "ui"):
         for path in (SRC_ROOT / layer).rglob("*.py"):
-            mods = _imported_modules(
-                ast.parse(path.read_text(encoding="utf-8"))
-            )
-            assert not any(
-                m.startswith("theme_craft.adapters") for m in mods
-            ), f"{path} must not import adapters"
-            if layer == "cli" or path.name in {"__init__.py", "presenters.py"}:
-                assert "gi" not in mods and "gi.repository" not in mods
+            _assert_presentation_imports_safe(layer, path)
