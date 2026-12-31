@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -272,3 +273,22 @@ def test_background_task_runner_serializes_and_delivers_results() -> None:
     assert runner.is_busy is False
     assert len(errors) == 1
     assert isinstance(errors[0], Gtk4ConflictError)
+
+
+def test_countdown_dialog_uses_choose_without_closed_race() -> None:
+    """Ensure countdown uses choose() and never binds closed signal."""
+    dialogs_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "theme_craft"
+        / "ui"
+        / "dialogs.py"
+    )
+    source = dialogs_path.read_text(encoding="utf-8")
+    cls_body = source.split("class _CountdownDialogSession:", 1)[1].split(
+        "\ndef present_rollback_countdown_dialog(", 1
+    )[0]
+    assert "self.dialog.choose(" in cls_body
+    assert "dialog.choose_finish(" in cls_body
+    assert 'connect("closed"' not in cls_body
+    assert 'connect_after("closed"' not in cls_body

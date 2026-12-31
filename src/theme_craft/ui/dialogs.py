@@ -278,13 +278,13 @@ class _CountdownDialogSession:
         )
         dialog.set_default_response("keep")
         dialog.set_close_response("dismiss")
-        dialog.connect("response", self._on_response)
-        dialog.connect("closed", self._on_closed)
         return dialog
 
     def present(self) -> None:
         """Show the countdown dialog and start the 1-second tick source."""
-        self.dialog.present(self._ctx.parent_widget)
+        self.dialog.choose(
+            self._ctx.parent_widget, None, self._on_choose_finished
+        )
         self._timer_id = GLib.timeout_add_seconds(1, self._on_tick)
 
     def _stop_timer(self) -> None:
@@ -306,20 +306,18 @@ class _CountdownDialogSession:
         self.dialog.force_close()
         return bool(GLib.SOURCE_REMOVE)
 
-    def _on_response(self, _dialog: Adw.AlertDialog, response: str) -> None:
-        """Translate button responses into controller transitions."""
+    def _on_choose_finished(
+        self, dialog: Adw.AlertDialog, result: object
+    ) -> None:
+        """Translate final dialog choice into controller transitions."""
         self._stop_timer()
+        response = str(dialog.choose_finish(result))
         if response == "keep":
             self.controller.confirm_keep()
         elif response == "rollback":
             self.controller.request_rollback()
         else:
             self.controller.dismiss()
-
-    def _on_closed(self, _dialog: Adw.AlertDialog) -> None:
-        """Treat direct window closure while running as rollback."""
-        self._stop_timer()
-        self.controller.dismiss()
 
     def _on_keep_confirmed(self) -> None:
         """Notify the user that the newly applied theme was kept."""
