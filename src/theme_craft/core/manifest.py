@@ -23,6 +23,10 @@ from theme_craft.core.constants import (
     MIN_BLUR_SIGMA,
     MIN_OPACITY,
 )
+from theme_craft.core.extension_settings import (
+    serialize_extension_settings,
+    validate_extension_settings,
+)
 from theme_craft.core.fs import read_json
 from theme_craft.core.validation import (
     validate_entry_name,
@@ -77,6 +81,7 @@ _TOP_LEVEL_FIELDS = frozenset(
         "layout",
         "gtk4",
         "extensions",
+        "extension_settings",
     }
 )
 _APPEARANCE_FIELDS = frozenset(
@@ -450,6 +455,10 @@ def parse_manifest(
     reader = _Reader(data, "", issues)
     reader.check_fields(_TOP_LEVEL_FIELDS)
     profile_id, name = _parse_identity(reader, expected_id)
+    ext_settings, ext_result = validate_extension_settings(
+        data.get("extension_settings") if isinstance(data, dict) else None
+    )
+    reader.add(ext_result)
     profile = ThemeProfile(
         profile_id=profile_id,
         name=name,
@@ -466,6 +475,7 @@ def parse_manifest(
         layout=_parse_layout(reader.section("layout")),
         gtk4=_parse_gtk4(reader.section("gtk4")),
         extensions=_parse_extensions(reader),
+        extension_settings=ext_settings,
     )
     result = ValidationResult(tuple(issues))
     return (profile if result.is_valid else None), result
@@ -568,7 +578,7 @@ def serialize_profile(profile: ThemeProfile) -> dict[str, object]:
     Returns:
         A JSON-serialisable dictionary in canonical field order.
     """
-    return {
+    payload: dict[str, object] = {
         "schema_version": profile.schema_version,
         "id": profile.profile_id,
         "name": profile.name,
@@ -588,6 +598,10 @@ def serialize_profile(profile: ThemeProfile) -> dict[str, object]:
         },
         "extensions": list(profile.extensions),
     }
+    serialized_ext = serialize_extension_settings(profile.extension_settings)
+    if serialized_ext:
+        payload["extension_settings"] = serialized_ext
+    return payload
 
 
 def validate_profile(profile: ThemeProfile) -> ValidationResult:

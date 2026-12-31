@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from theme_craft.models.enums import Gtk4EntryKind
 from theme_craft.models.extension import ExtensionStatus
+from theme_craft.models.profile import ExtensionSettingsMap
 from theme_craft.models.settings import SettingValue
 
 
@@ -39,6 +40,8 @@ class RollbackSnapshot:
         enabled_managed_extensions: Managed extensions enabled before, or
             ``None`` when the switch did not touch extensions.
         gtk4_entries: Managed GTK4 entries present before.
+        extension_settings: Captured managed-extension dconf subtrees prior
+            to the switch, or ``None`` if extension settings were not touched.
     """
 
     snapshot_id: str
@@ -47,6 +50,7 @@ class RollbackSnapshot:
     settings: Mapping[str, SettingValue | None]
     enabled_managed_extensions: frozenset[str] | None = None
     gtk4_entries: tuple[Gtk4Entry, ...] = ()
+    extension_settings: ExtensionSettingsMap | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +61,7 @@ class NativeBaseline:
     shell_version: str | None
     settings: Mapping[str, SettingValue | None]
     enabled_managed_extensions: frozenset[str]
+    extension_settings: ExtensionSettingsMap = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

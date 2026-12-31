@@ -34,8 +34,14 @@ from theme_craft.core.constants import (
     APPEARANCE_KEYS,
     APPEARANCE_KEYS_BY_ID,
     EXTENSION_SLOTS_BY_UUID,
+    MANAGED_EXTENSION_DCONF_PREFIXES,
     MANAGED_EXTENSION_UUIDS,
     NATIVE_PROFILE_ID,
+    extension_dconf_dir,
+)
+from theme_craft.core.extension_settings import (
+    build_atomic_dconf_sections,
+    capture_extension_settings,
 )
 from theme_craft.core.fs import exclusive_lock, utc_timestamp
 from theme_craft.core.gtk4_manager import Gtk4Manager
@@ -61,7 +67,11 @@ from theme_craft.models.enums import (
     ThemeComponent,
 )
 from theme_craft.models.options import SwitchOptions
-from theme_craft.models.profile import Gtk4Assets, ThemeProfile
+from theme_craft.models.profile import (
+    ExtensionSettingsMap,
+    Gtk4Assets,
+    ThemeProfile,
+)
 from theme_craft.models.results import (
     PlannedAction,
     SwitchPlan,
@@ -112,6 +122,10 @@ class SwitchTarget:
         extensions: Managed extensions to enable; ``None`` skips the
             extension steps entirely.
         gtk4: GTK4 step; ``None`` skips the GTK4 steps entirely.
+        extension_settings: Managed-extension dconf subtrees to load;
+            ``None`` skips extension-settings steps.
+        reset_extension_prefixes: Managed dconf prefixes to reset before
+            loading (used to purge dirty keys on rollback/native restore).
         needs_baseline: Capture the native baseline first.
     """
 
@@ -120,6 +134,8 @@ class SwitchTarget:
     settings: Mapping[str, SettingValue | None]
     extensions: tuple[str, ...] | None
     gtk4: Gtk4Install | Gtk4Restore | None
+    extension_settings: ExtensionSettingsMap | None = None
+    reset_extension_prefixes: tuple[str, ...] = ()
     needs_baseline: bool = False
 
 
@@ -184,6 +200,9 @@ class ThemeSwitcher:
             ActionKind.DISABLE_EXTENSION: self._do_disable_extension,
             ActionKind.STAGE_GTK4: self._do_stage_gtk4,
             ActionKind.INSTALL_GTK4: self._do_install_gtk4,
+            ActionKind.RESET_EXTENSION_SETTINGS: (
+                self._do_reset_extension_settings
+            ),
             ActionKind.WRITE_SETTING: self._do_write_setting,
             ActionKind.RESET_SETTING: self._do_reset_setting,
             ActionKind.ENABLE_EXTENSION: self._do_enable_extension,
@@ -270,26 +289,36 @@ class ThemeSwitcher:
             )
         profile = self._store.load(profile_id)
         profile_dir = self._store.profile_dir(profile_id)
+        include_exts = options.includes(ThemeComponent.EXTENSIONS)
         if is_native:
+            baseline = self._baseline.load()
             settings = self._native_settings(options.components)
+            ext_settings: ExtensionSettingsMap | None = (
+                baseline.extension_settings if include_exts else None
+            )
+            reset_prefixes = (
+                self._compute_reset_prefixes(ext_settings)
+                if ext_settings is not None
+                else ()
+            )
         else:
             settings = desired_settings(
                 profile, options.components, profile_dir
             )
+            ext_settings = profile.extension_settings if include_exts else None
+            reset_prefixes = ()
         return SwitchTarget(
             label=profile_id,
             new_active_id=profile_id,
             settings=settings,
-            extensions=(
-                profile.extensions
-                if options.includes(ThemeComponent.EXTENSIONS)
-                else None
-            ),
+            extensions=profile.extensions if include_exts else None,
             gtk4=(
                 self._gtk4_install(profile, profile_dir)
                 if options.includes(ThemeComponent.THEME)
                 else None
             ),
+            extension_settings=ext_settings,
+            reset_extension_prefixes=reset_prefixes,
             needs_baseline=not has_baseline,
         )
 
@@ -330,13 +359,35 @@ class ThemeSwitcher:
             if snapshot.enabled_managed_extensions is None
             else tuple(sorted(snapshot.enabled_managed_extensions))
         )
+        ext_settings = snapshot.extension_settings
+        reset_prefixes = (
+            self._compute_reset_prefixes(ext_settings)
+            if ext_settings is not None
+            else ()
+        )
         return SwitchTarget(
             label=ROLLBACK_LABEL,
             new_active_id=snapshot.previous_profile_id,
             settings=dict(snapshot.settings),
             extensions=extensions,
             gtk4=gtk4,
+            extension_settings=ext_settings,
+            reset_extension_prefixes=reset_prefixes,
         )
+
+    def _compute_reset_prefixes(
+        self, desired_ext_settings: ExtensionSettingsMap
+    ) -> tuple[str, ...]:
+        """Return managed dconf prefixes containing keys absent in target."""
+        desired_by_prefix = _index_subtrees_by_prefix(desired_ext_settings)
+        to_reset: list[str] = []
+        for prefix in sorted(MANAGED_EXTENSION_DCONF_PREFIXES):
+            current = self._adapter.read_dconf_subtree(prefix)
+            if not current:
+                continue
+            if _has_extra_keys(current, desired_by_prefix.get(prefix, {})):
+                to_reset.append(prefix)
+        return tuple(to_reset)
 
     # ------------------------------------------------------------------
     # Planning (read-only)
@@ -364,6 +415,7 @@ class ThemeSwitcher:
         disables, enables = self._plan_extensions(target, warnings)
         actions.extend(disables)
         actions.extend(self._plan_gtk4(target))
+        actions.extend(self._plan_extension_settings(target))
         actions.extend(self._plan_settings(target, warnings))
         actions.extend(enables)
         actions.append(
@@ -435,11 +487,36 @@ class ThemeSwitcher:
             )
         return actions
 
+    @staticmethod
+    def _plan_extension_settings(target: SwitchTarget) -> list[PlannedAction]:
+        """Plan managed extension subtree resets and loads."""
+        actions: list[PlannedAction] = [
+            PlannedAction(
+                ActionKind.RESET_EXTENSION_SETTINGS,
+                prefix,
+                description="清理新增的托管扩展配置子树",
+            )
+            for prefix in target.reset_extension_prefixes
+        ]
+        if not target.extension_settings:
+            return actions
+        for uuid in sorted(target.extension_settings):
+            if any(target.extension_settings[uuid].values()):
+                actions.append(
+                    PlannedAction(
+                        ActionKind.WRITE_EXTENSION_SETTINGS,
+                        uuid,
+                        description="写入托管扩展配置子树",
+                    )
+                )
+        return actions
+
     def _plan_settings(
         self, target: SwitchTarget, warnings: list[ValidationIssue]
     ) -> list[PlannedAction]:
         """Plan writes/resets for keys whose value actually changes."""
-        actions: list[PlannedAction] = []
+        writes: list[PlannedAction] = []
+        resets: list[PlannedAction] = []
         for key in APPEARANCE_KEYS:
             if key.key_id not in target.settings:
                 continue
@@ -450,15 +527,25 @@ class ThemeSwitcher:
             current = self._adapter.read_setting(key)
             if current == desired:
                 continue
-            kind = (
-                ActionKind.RESET_SETTING
-                if desired is None
-                else ActionKind.WRITE_SETTING
-            )
-            actions.append(
-                PlannedAction(kind, key.key_id, before=current, after=desired)
-            )
-        return actions
+            if desired is None:
+                resets.append(
+                    PlannedAction(
+                        ActionKind.RESET_SETTING,
+                        key.key_id,
+                        before=current,
+                        after=None,
+                    )
+                )
+            else:
+                writes.append(
+                    PlannedAction(
+                        ActionKind.WRITE_SETTING,
+                        key.key_id,
+                        before=current,
+                        after=desired,
+                    )
+                )
+        return writes + resets
 
     # ------------------------------------------------------------------
     # Execution
@@ -490,6 +577,27 @@ class ThemeSwitcher:
                 prev_dir = ext_dir
         return [tuple(group) for group in groups]
 
+    @classmethod
+    def _group_dconf_writes(
+        cls, actions: tuple[PlannedAction, ...]
+    ) -> list[tuple[PlannedAction, ...]]:
+        """Group consecutive extension/setting writes for one atomic load."""
+        dconf_kinds = {
+            ActionKind.WRITE_EXTENSION_SETTINGS,
+            ActionKind.WRITE_SETTING,
+        }
+        groups: list[list[PlannedAction]] = []
+        for action in actions:
+            if (
+                action.kind in dconf_kinds
+                and groups
+                and groups[-1][0].kind in dconf_kinds
+            ):
+                groups[-1].append(action)
+            else:
+                groups.append([action])
+        return [tuple(group) for group in groups]
+
     def _execute(
         self, target: SwitchTarget, plan: SwitchPlan, previous: str | None
     ) -> SwitchReport:
@@ -497,11 +605,15 @@ class ThemeSwitcher:
         txn = _Transaction(target, self._state.new_transaction_dir())
         undo_stack: list[_Undo] = []
         step = "preflight"
+        dconf_kinds = {
+            ActionKind.WRITE_EXTENSION_SETTINGS,
+            ActionKind.WRITE_SETTING,
+        }
         try:
-            for group in self._partition_actions(plan.actions):
+            for group in self._group_dconf_writes(plan.actions):
                 step = group[0].kind.value
-                if len(group) > 1:
-                    self._do_write_settings_batch(group, txn, undo_stack)
+                if group[0].kind in dconf_kinds:
+                    self._do_atomic_dconf_load(group, txn, undo_stack)
                 else:
                     undo = self._handlers[group[0].kind](group[0], txn)
                     if undo is not None:
@@ -576,6 +688,11 @@ class ThemeSwitcher:
             if txn.target.extensions is None
             else enabled_managed_extensions(self._adapter)
         )
+        captured_ext_settings = (
+            None
+            if txn.target.extensions is None
+            else capture_extension_settings(self._adapter)
+        )
         snapshot = RollbackSnapshot(
             snapshot_id=self._state.new_snapshot_id(),
             created_at=utc_timestamp(),
@@ -583,6 +700,7 @@ class ThemeSwitcher:
             settings=read_appearance_settings(self._adapter),
             enabled_managed_extensions=captured_extensions,
             gtk4_entries=self._gtk4.managed_entries(),
+            extension_settings=captured_ext_settings,
         )
         self._state.save_snapshot(snapshot)
         txn.snapshot = snapshot
@@ -697,6 +815,94 @@ class ThemeSwitcher:
         remove = functools.partial(self._gtk4.remove_installed, created)
         return _Undo("install-gtk4", remove)
 
+    def _do_reset_extension_settings(
+        self, action: PlannedAction, _txn: _Transaction
+    ) -> _Undo:
+        """Reset a managed extension dconf subtree and record its undo."""
+        prefix = action.target
+        before = self._adapter.read_dconf_subtree(prefix)
+        self._adapter.reset_dconf_subtree(prefix)
+        restore = functools.partial(self._restore_dconf_prefix, prefix, before)
+        return _Undo(f"reset-ext-dconf {prefix}", restore)
+
+    def _restore_dconf_prefix(
+        self, prefix: str, before: Mapping[str, Mapping[str, str]]
+    ) -> None:
+        """Restore a single managed dconf prefix during transactional undo."""
+        if not before:
+            return
+        base = prefix.strip("/")
+        sections = {
+            (f"{base}/{rel}" if rel else base): dict(entries)
+            for rel, entries in before.items()
+            if entries
+        }
+        self._adapter.load_dconf_tree(sections)
+
+    def _do_atomic_dconf_load(
+        self,
+        actions: tuple[PlannedAction, ...],
+        txn: _Transaction,
+        undo_stack: list[_Undo],
+    ) -> None:
+        """Merge extension subtrees and appearance keys into one dconf load."""
+        ext_sub: dict[str, Mapping[str, Mapping[str, str]]] = {}
+        explicit: dict[str, SettingValue] = {}
+        for action in actions:
+            if action.kind is ActionKind.WRITE_EXTENSION_SETTINGS:
+                if txn.target.extension_settings is not None:
+                    ext_sub[action.target] = txn.target.extension_settings[
+                        action.target
+                    ]
+                continue
+            key = APPEARANCE_KEYS_BY_ID[action.target]
+            if action.after is None:
+                raise ValueError(f"写入 {action.target} 缺少目标值")
+            explicit[action.target] = action.after
+            undo_stack.append(self._setting_undo(key, action, txn))
+
+        if ext_sub:
+            self._overlay_explicit_target_settings(txn, explicit)
+            undo_stack.append(
+                _Undo(
+                    "extension-settings",
+                    functools.partial(
+                        self._restore_extension_settings, txn, tuple(ext_sub)
+                    ),
+                )
+            )
+        sections = build_atomic_dconf_sections(ext_sub, explicit)
+        self._adapter.load_dconf_tree(sections)
+
+    def _overlay_explicit_target_settings(
+        self, txn: _Transaction, explicit: dict[str, SettingValue]
+    ) -> None:
+        """Ensure explicit target dock/visual keys override extension trees."""
+        for key_id, value in txn.target.settings.items():
+            if value is None or key_id in explicit:
+                continue
+            key = APPEARANCE_KEYS_BY_ID[key_id]
+            if self._adapter.is_setting_supported(key):
+                explicit[key_id] = value
+
+    def _restore_extension_settings(
+        self, txn: _Transaction, written_uuids: tuple[str, ...]
+    ) -> None:
+        """Undo extension-settings writes on mid-transaction failure."""
+        prior = (
+            txn.snapshot.extension_settings
+            if txn.snapshot is not None
+            else None
+        )
+        prior_map: ExtensionSettingsMap = prior if prior is not None else {}
+        touched_prefixes = {extension_dconf_dir(u) for u in written_uuids}
+        for prefix in sorted(touched_prefixes):
+            self._adapter.reset_dconf_subtree(prefix)
+        if prior_map:
+            self._adapter.load_dconf_tree(
+                build_atomic_dconf_sections(prior_map, {})
+            )
+
     def _do_write_setting(
         self, action: PlannedAction, txn: _Transaction
     ) -> _Undo:
@@ -761,6 +967,33 @@ class ThemeSwitcher:
             )
         )
         return None
+
+
+def _index_subtrees_by_prefix(
+    ext_settings: ExtensionSettingsMap,
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Index ``extension_settings`` by canonical managed dconf prefix."""
+    indexed: dict[str, dict[str, dict[str, str]]] = {}
+    for uuid, sections in ext_settings.items():
+        prefix = extension_dconf_dir(uuid)
+        target = indexed.setdefault(prefix, {})
+        for rel_section, entries in sections.items():
+            if entries:
+                target.setdefault(rel_section, {}).update(entries)
+    return indexed
+
+
+def _has_extra_keys(
+    current: Mapping[str, Mapping[str, str]],
+    desired: Mapping[str, Mapping[str, str]],
+) -> bool:
+    """Return ``True`` if ``current`` has any section/key absent in target."""
+    for rel_section, entries in current.items():
+        desired_entries = desired.get(rel_section, {})
+        for key in entries:
+            if key not in desired_entries:
+                return True
+    return False
 
 
 def _warning(code: str, subject: str) -> ValidationIssue:

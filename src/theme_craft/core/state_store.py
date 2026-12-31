@@ -7,6 +7,10 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from theme_craft.core.constants import APPEARANCE_KEYS_BY_ID, MAX_STATE_BYTES
+from theme_craft.core.extension_settings import (
+    serialize_extension_settings,
+    validate_extension_settings,
+)
 from theme_craft.core.fs import (
     atomic_write_json,
     atomic_write_text,
@@ -100,6 +104,11 @@ def snapshot_to_dict(snapshot: RollbackSnapshot) -> dict[str, object]:
         if snapshot.enabled_managed_extensions is None
         else sorted(snapshot.enabled_managed_extensions)
     )
+    ext_settings = (
+        None
+        if snapshot.extension_settings is None
+        else serialize_extension_settings(snapshot.extension_settings)
+    )
     return {
         "schema_version": _STATE_SCHEMA_VERSION,
         "snapshot_id": snapshot.snapshot_id,
@@ -108,6 +117,7 @@ def snapshot_to_dict(snapshot: RollbackSnapshot) -> dict[str, object]:
         "settings": settings_to_dict(snapshot.settings),
         "enabled_managed_extensions": extensions,
         "gtk4_entries": [entry_to_dict(e) for e in snapshot.gtk4_entries],
+        "extension_settings": ext_settings,
     }
 
 
@@ -128,6 +138,11 @@ def snapshot_from_dict(data: object) -> RollbackSnapshot:
     entries = data.get("gtk4_entries", [])
     if not isinstance(entries, list):
         raise ManifestError("gtk4_entries 必须是数组")
+    raw_ext = data.get("extension_settings")
+    ext_settings = None
+    if raw_ext is not None:
+        ext_settings, ext_result = validate_extension_settings(raw_ext)
+        ext_result.raise_if_invalid(ManifestError)
     return RollbackSnapshot(
         snapshot_id=str(data.get("snapshot_id", "")),
         created_at=str(data.get("created_at", "")),
@@ -140,6 +155,7 @@ def snapshot_from_dict(data: object) -> RollbackSnapshot:
             "enabled_managed_extensions",
         ),
         gtk4_entries=tuple(entry_from_dict(item) for item in entries),
+        extension_settings=ext_settings,
     )
 
 

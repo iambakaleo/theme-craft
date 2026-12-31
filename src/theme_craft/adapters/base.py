@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -79,6 +79,20 @@ class SystemAdapter(Protocol):
 
     def dump_dconf_path(self, path: str) -> str:
         """Return ``dconf dump`` output of an archive directory."""
+        ...
+
+    def read_dconf_subtree(self, prefix: str) -> dict[str, dict[str, str]]:
+        """Read and parse a whitelisted managed-extension dconf subtree."""
+        ...
+
+    def reset_dconf_subtree(self, prefix: str) -> None:
+        """Recursively reset a whitelisted managed-extension dconf subtree."""
+        ...
+
+    def load_dconf_tree(
+        self, sections: Mapping[str, Mapping[str, str]]
+    ) -> None:
+        """Atomically apply a validated tree via ``dconf load /``."""
         ...
 
     def list_installed_extensions(self) -> frozenset[str]:

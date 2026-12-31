@@ -7,7 +7,8 @@ This is a leaf module. It may import only ``theme_craft.models`` and
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 
 from theme_craft.errors import SafetyViolationError
 from theme_craft.models.enums import (
@@ -62,6 +63,10 @@ EXTENSION_UUID_PATTERN = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9._-]+"
 )
 SHA256_HEX_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
+EXTENSION_SETTINGS_SECTION_PATTERN = re.compile(
+    r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*"
+)
+EXTENSION_SETTINGS_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
 MANIFEST_SCHEMA_VERSION = 1
 SETTINGS_SCHEMA_VERSION = 1
@@ -69,6 +74,8 @@ CATALOG_SCHEMA_VERSION = 1
 MANAGED_INSTALLS_SCHEMA_VERSION = 1
 TWEAK_OVERRIDES_SCHEMA_VERSION = 1
 MAX_MANIFEST_BYTES = 256 * 1024
+MAX_EXTENSION_SETTINGS_KEYS_PER_EXT = 500
+MAX_EXTENSION_SETTINGS_BYTES = 256 * 1024
 MAX_SETTINGS_BYTES = 64 * 1024
 MAX_CATALOG_BYTES = 1024 * 1024
 MAX_STATE_BYTES = 1024 * 1024
@@ -457,6 +464,39 @@ SHARED_DCONF_EXTENSION_SIBLINGS: dict[str, frozenset[str]] = {
     DASH_TO_DOCK_UUID: frozenset({UBUNTU_DOCK_UUID}),
 }
 
+# Read-only whitelist mapping each managed extension UUID to its official
+# GSettings/dconf subtree prefix.
+MANAGED_EXTENSION_DCONF_DIRS: Mapping[str, str] = MappingProxyType(
+    {
+        UBUNTU_DOCK_UUID: DOCK_DCONF_DIR,
+        DASH_TO_DOCK_UUID: DOCK_DCONF_DIR,
+        DASH_TO_PANEL_UUID: "/org/gnome/shell/extensions/dash-to-panel/",
+        "tilingshell@ferrarodomenico.com": (
+            "/org/gnome/shell/extensions/tilingshell/"
+        ),
+        USER_THEME_UUID: USER_THEME_DCONF_DIR,
+        BLUR_MY_SHELL_UUID: BLUR_MY_SHELL_DCONF_DIR,
+        "arcmenu@arcmenu.com": "/org/gnome/shell/extensions/arcmenu/",
+        "just-perfection-desktop@just-perfection": (
+            "/org/gnome/shell/extensions/just-perfection/"
+        ),
+        "rounded-window-corners@fxgn": (
+            "/org/gnome/shell/extensions/rounded-window-corners-reborn/"
+        ),
+        "burn-my-windows@schneegans.github.com": (
+            "/org/gnome/shell/extensions/burn-my-windows/"
+        ),
+        "compiz-windows-effect@hermes83.github.com": (
+            "/org/gnome/shell/extensions/compiz-windows-effect/"
+        ),
+        "logomenu@aryan_k": "/org/gnome/shell/extensions/logo-menu/",
+    }
+)
+
+MANAGED_EXTENSION_DCONF_PREFIXES: frozenset[str] = frozenset(
+    MANAGED_EXTENSION_DCONF_DIRS.values()
+)
+
 
 # ---------------------------------------------------------------------------
 # Guards
@@ -526,6 +566,46 @@ def ensure_managed_extension(uuid: str) -> str:
     if uuid not in MANAGED_EXTENSION_UUIDS:
         raise SafetyViolationError(f"扩展不在托管池中，拒绝操作：{uuid}")
     return uuid
+
+
+def extension_dconf_dir(uuid: str) -> str:
+    """Return the whitelisted dconf subtree prefix for managed ``uuid``.
+
+    Args:
+        uuid: Managed extension UUID.
+
+    Returns:
+        Canonical dconf directory ending with ``/``.
+
+    Raises:
+        SafetyViolationError: If ``uuid`` is outside the managed pool or
+            has no registered dconf prefix.
+    """
+    ensure_managed_extension(uuid)
+    dconf_dir = MANAGED_EXTENSION_DCONF_DIRS.get(uuid)
+    if dconf_dir is None:
+        raise SafetyViolationError(f"扩展未注册 dconf 子树白名单：{uuid}")
+    return ensure_extension_dconf_dir(dconf_dir)
+
+
+def ensure_extension_dconf_dir(path: str) -> str:
+    """Ensure ``path`` is a whitelisted managed-extension dconf prefix.
+
+    Args:
+        path: Candidate dconf directory path.
+
+    Returns:
+        The validated dconf directory path.
+
+    Raises:
+        SafetyViolationError: If ``path`` is not in the managed extension
+            dconf whitelist or overlaps any forbidden prefix.
+    """
+    if path not in MANAGED_EXTENSION_DCONF_PREFIXES or path.startswith(
+        FORBIDDEN_DCONF_PREFIXES
+    ):
+        raise SafetyViolationError(f"托管扩展 dconf 路径不在白名单中：{path}")
+    return path
 
 
 def deduplicate_extensions_by_slot(uuids: Iterable[str]) -> tuple[str, ...]:

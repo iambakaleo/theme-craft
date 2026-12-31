@@ -21,6 +21,11 @@ from theme_craft.core.constants import (
     NATIVE_PROFILE_NAME,
     deduplicate_extensions_by_slot,
 )
+from theme_craft.core.extension_settings import (
+    capture_extension_settings,
+    serialize_extension_settings,
+    validate_extension_settings,
+)
 from theme_craft.core.fs import (
     atomic_write_json,
     atomic_write_text,
@@ -103,6 +108,7 @@ def build_native_profile(baseline: NativeBaseline) -> ThemeProfile:
         extensions=deduplicate_extensions_by_slot(
             baseline.enabled_managed_extensions
         ),
+        extension_settings=baseline.extension_settings,
     )
 
 
@@ -121,7 +127,7 @@ def baseline_to_dict(baseline: NativeBaseline) -> dict[str, object]:
     Returns:
         A JSON-serialisable dictionary.
     """
-    return {
+    payload: dict[str, object] = {
         "schema_version": _BASELINE_SCHEMA_VERSION,
         "captured_at": baseline.captured_at,
         "shell_version": baseline.shell_version,
@@ -130,6 +136,10 @@ def baseline_to_dict(baseline: NativeBaseline) -> dict[str, object]:
             baseline.enabled_managed_extensions
         ),
     }
+    ext_settings = serialize_extension_settings(baseline.extension_settings)
+    if ext_settings:
+        payload["extension_settings"] = ext_settings
+    return payload
 
 
 def baseline_from_dict(data: object) -> NativeBaseline:
@@ -150,6 +160,10 @@ def baseline_from_dict(data: object) -> NativeBaseline:
     if not isinstance(extensions, list):
         raise ManifestError("enabled_managed_extensions 必须是数组")
     shell_version = data.get("shell_version")
+    ext_settings, ext_result = validate_extension_settings(
+        data.get("extension_settings")
+    )
+    ext_result.raise_if_invalid(ManifestError)
     return NativeBaseline(
         captured_at=str(data.get("captured_at", "")),
         shell_version=shell_version
@@ -161,6 +175,7 @@ def baseline_from_dict(data: object) -> NativeBaseline:
             for uuid in extensions
             if isinstance(uuid, str) and uuid in MANAGED_EXTENSION_UUIDS
         ),
+        extension_settings=ext_settings,
     )
 
 
@@ -224,6 +239,7 @@ class NativeBaselineManager:
             enabled_managed_extensions=enabled_managed_extensions(
                 self._adapter
             ),
+            extension_settings=capture_extension_settings(self._adapter),
         )
         archives = {
             path: self._adapter.dump_dconf_path(path)

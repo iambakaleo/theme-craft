@@ -370,6 +370,8 @@ class ImportPreflightViewModel:
         blocking_reasons: Blocking security or validation error messages.
         warnings: Non-blocking compatibility warning messages.
         can_confirm: Initial sensitivity of the 'Confirm Import' button.
+        extension_settings_summary: Localized summary of bundled managed
+            extension dconf parameters.
     """
 
     archive_name: str
@@ -388,6 +390,7 @@ class ImportPreflightViewModel:
     blocking_reasons: tuple[str, ...]
     warnings: tuple[str, ...]
     can_confirm: bool
+    extension_settings_summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1817,6 +1820,15 @@ def build_import_preflight_view(
         if report.is_safe
         else tr("检测到安全风险或清单校验错误，已阻止导入")
     )
+    extension_settings_summary = (
+        tr(
+            "内含扩展配置：共 {ext_count} 项托管扩展（{key_count} 个参数）",
+            ext_count=report.extension_settings_extension_count,
+            key_count=report.extension_settings_key_count,
+        )
+        if report.extension_settings_extension_count > 0
+        else tr("无托管扩展配置参数")
+    )
     return ImportPreflightViewModel(
         archive_name=report.archive_path.name,
         is_safe=report.is_safe,
@@ -1834,6 +1846,7 @@ def build_import_preflight_view(
         blocking_reasons=blocking,
         warnings=non_collision_warnings,
         can_confirm=report.is_safe and not has_collision,
+        extension_settings_summary=extension_settings_summary,
     )
 
 
