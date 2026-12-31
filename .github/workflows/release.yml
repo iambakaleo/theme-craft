@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Quality & version gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install project with dev tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Bytecode compilation check
+        run: python -m compileall -q src tests packaging
+
+      - name: Ruff lint
+        run: ruff check src tests packaging
+
+      - name: Ruff format check
+        run: ruff format --check src tests packaging
+
+      - name: Pytest suite
+        run: pytest -v
+
+      - name: Verify version consistency
+        env:
+          TC_REF: ${{ github.ref }}
+          TC_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          import theme_craft
+
+          pyproject_ver = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          pkg_ver = theme_craft.__version__
+          assert pyproject_ver == pkg_ver, (
+              f"Version mismatch: pyproject={pyproject_ver} vs __init__={pkg_ver}"
+          )
+          ref = os.environ.get("TC_REF", "")
+          ref_name = os.environ.get("TC_REF_NAME", "")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref_name.removeprefix("v")
+              assert tag_ver == pyproject_ver, (
+                  f"Tag {ref_name} does not match version {pyproject_ver}"
+              )
+          print(f"Verified release version: {pkg_ver}")
+          PY
+
+  build-and-release:
+    name: Build packages & publish release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install PEP 517 build tool
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build
+
+      - name: Build rootless .deb package
+        run: |
+          python packaging/build_deb.py --no-checksums --output-dir dist
+          dpkg-deb -I dist/*.deb
+          dpkg-deb -c dist/*.deb
+
+      - name: Build wheel and sdist
+        run: python -m build --outdir dist
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.deb *.whl *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: theme-craft-dist
+          path: |
+            dist/*.deb
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" \
+            dist/*.deb dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
+            --title "Theme Craft $TAG_NAME" \
+            --generate-notes
