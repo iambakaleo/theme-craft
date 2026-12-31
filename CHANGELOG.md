@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+
+## [1.1.0] - 2026-12-31
+
+### Added
+- GUI 中/英双语支持与即时热切换（`auto` / `zh_CN` / `en_US`，内置 512 条 GNOME HIG 英文词表，持久化至 `settings.json`）。
+- AST 词表完整性与占位符一致性静态测试门禁。
+
+### Fixed
+- 修复 15 秒防变砖倒计时弹窗信号竞态，迁移至 `Adw.AlertDialog.choose()`，点击「保留更改」不再误触发自动回滚。
+
 ## [1.0.0] - 2026-12-31
 
 ### Phase 1 — Core Engine & Safety Foundation
