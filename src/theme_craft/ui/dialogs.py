@@ -583,6 +583,7 @@ class _ImportPreflightDialogState:
             (tr("作者"), self._vm.author),
             (tr("描述"), self._vm.description),
             (tr("预计解压规模"), self._vm.size_summary),
+            (tr("内含扩展配置"), self._vm.extension_settings_summary),
         ):
             row = Adw.ActionRow(title=title, subtitle=subtitle)
             row.set_use_markup(False)

@@ -510,5 +510,8 @@
   "导入与安全": "Import & Security",
   "微调与扩展": "Tweaks & Extensions",
   "Theme Craft": "Theme Craft",
-  "界面语言已切换": "Interface language updated"
+  "界面语言已切换": "Interface language updated",
+  "内含扩展配置": "Bundled Extension Settings",
+  "内含扩展配置：共 {ext_count} 项托管扩展（{key_count} 个参数）": "Bundled extension settings: {ext_count} managed extension(s) ({key_count} parameter(s))",
+  "无托管扩展配置参数": "No bundled managed extension parameters"
 }

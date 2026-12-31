@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from theme_craft.models.enums import Gtk4Mode
 from theme_craft.models.settings import AppearanceSettings, LayoutSettings
 
 DEFAULT_GTK4_ENTRIES: tuple[str, ...] = ("gtk.css", "gtk-dark.css", "assets")
+ExtensionSettingsMap = Mapping[str, Mapping[str, Mapping[str, str]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +46,8 @@ class ThemeProfile:
         layout: Window buttons and dock layout.
         gtk4: GTK4 asset deployment.
         extensions: Managed extensions to enable for this profile.
+        extension_settings: Pure-data dconf subtrees for managed extensions
+            structured as ``{uuid: {relative_section: {key: gvariant}}}``.
     """
 
     profile_id: str
@@ -60,6 +64,7 @@ class ThemeProfile:
     layout: LayoutSettings = field(default_factory=LayoutSettings)
     gtk4: Gtk4Assets = field(default_factory=Gtk4Assets)
     extensions: tuple[str, ...] = ()
+    extension_settings: ExtensionSettingsMap = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

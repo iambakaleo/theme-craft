@@ -45,7 +45,12 @@ from theme_craft.models.packaging import (
     ImportInspectionReport,
     ImportReport,
 )
-from theme_craft.models.profile import Gtk4Assets, ProfileSummary, ThemeProfile
+from theme_craft.models.profile import (
+    ExtensionSettingsMap,
+    Gtk4Assets,
+    ProfileSummary,
+    ThemeProfile,
+)
 from theme_craft.models.results import (
     PlannedAction,
     SwitchPlan,
@@ -110,6 +115,7 @@ __all__ = [
     "ExtensionOwnership",
     "ExtensionReconcileReport",
     "ExtensionRole",
+    "ExtensionSettingsMap",
     "ExtensionSlot",
     "ExtensionStatus",
     "ExtensionToggleReport",

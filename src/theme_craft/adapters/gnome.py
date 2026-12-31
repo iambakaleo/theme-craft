@@ -8,9 +8,13 @@ re-checks the safety red lines before running anything (defence in depth).
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from theme_craft.adapters.base import CommandResult, CommandRunner
+from theme_craft.adapters.dconf_ini import (
+    format_dconf_load_payload,
+    parse_dconf_ini,
+)
 from theme_craft.adapters.gvariant import (
     format_gvariant,
     format_gvariant_string_array,
@@ -21,6 +25,7 @@ from theme_craft.adapters.runner import SubprocessRunner
 from theme_craft.core.constants import (
     SHELL_DISABLED_EXTENSIONS_DCONF_PATH,
     ensure_archive_path_allowed,
+    ensure_extension_dconf_dir,
     ensure_extension_uuid,
     ensure_key_allowed,
     ensure_managed_extension,
@@ -170,6 +175,26 @@ class GnomeSystemAdapter:
         """Dump an archive-whitelisted dconf directory."""
         ensure_archive_path_allowed(path)
         return self._run_checked(["dconf", "dump", path]).stdout
+
+    def read_dconf_subtree(self, prefix: str) -> dict[str, dict[str, str]]:
+        """Read and parse a whitelisted managed-extension dconf subtree."""
+        ensure_extension_dconf_dir(prefix)
+        raw = self._run_checked(["dconf", "dump", prefix]).stdout
+        return parse_dconf_ini(raw)
+
+    def reset_dconf_subtree(self, prefix: str) -> None:
+        """Recursively reset a whitelisted managed-extension dconf subtree."""
+        ensure_extension_dconf_dir(prefix)
+        self._run_checked(["dconf", "reset", "-f", prefix])
+
+    def load_dconf_tree(
+        self, sections: Mapping[str, Mapping[str, str]]
+    ) -> None:
+        """Atomically load a validated tree via ``dconf load /``."""
+        payload = format_dconf_load_payload(sections)
+        if not payload:
+            return
+        self._run_checked(["dconf", "load", "/"], input_text=payload)
 
     # -- extensions --------------------------------------------------------
 

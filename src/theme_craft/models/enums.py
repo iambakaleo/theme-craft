@@ -114,6 +114,8 @@ class ActionKind(str, Enum):
     INSTALL_GTK4 = "install-gtk4"
     WRITE_SETTING = "write-setting"
     RESET_SETTING = "reset-setting"
+    WRITE_EXTENSION_SETTINGS = "write-extension-settings"
+    RESET_EXTENSION_SETTINGS = "reset-extension-settings"
     ENABLE_EXTENSION = "enable-extension"
     COMMIT_STATE = "commit-state"
 

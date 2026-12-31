@@ -47,6 +47,10 @@ from theme_craft.core.constants import (
     MAX_MANIFEST_BYTES,
     WALLPAPERS_DIR_NAME,
 )
+from theme_craft.core.extension_settings import (
+    count_extension_settings,
+    sanitize_extension_settings_for_export,
+)
 from theme_craft.core.fs import (
     atomic_write_json,
     exclusive_lock,
@@ -160,7 +164,11 @@ _UNSAFE_ERROR_CODES: frozenset[str] = frozenset(
     {
         "encrypted-entry",
         "executable-file",
+        "extension-settings-limit",
         "forbidden-script",
+        "invalid-extension-key",
+        "invalid-extension-section",
+        "invalid-extension-value",
         "path-traversal",
         "special-file",
         "zip-bomb",
@@ -210,6 +218,7 @@ class _ExportPlan:
     files: dict[str, Path] = field(default_factory=dict)
     included_wallpapers: list[str] = field(default_factory=list)
     sanitized_wallpapers: list[str] = field(default_factory=list)
+    sanitized_extension_settings_count: int = 0
 
 
 class ThemePackager:
@@ -286,6 +295,9 @@ class ThemePackager:
             sha256=file_sha256(output_path),
             included_wallpapers=tuple(plan.included_wallpapers),
             sanitized_wallpapers=tuple(plan.sanitized_wallpapers),
+            sanitized_extension_settings_count=(
+                plan.sanitized_extension_settings_count
+            ),
         )
 
     def _build_export_plan(
@@ -319,6 +331,9 @@ class ThemePackager:
             included=included,
             sanitized=sanitized,
         )
+        clean_ext_settings, stripped_ext_count = (
+            sanitize_extension_settings_for_export(profile.extension_settings)
+        )
         clean_profile = dataclasses.replace(
             profile,
             locked=False,
@@ -331,9 +346,16 @@ class ThemePackager:
                     options=wallpaper.options,
                 ),
             ),
+            extension_settings=clean_ext_settings,
         )
         validate_profile(clean_profile).raise_if_invalid(ManifestError)
-        return _ExportPlan(clean_profile, files, included, sanitized)
+        return _ExportPlan(
+            clean_profile,
+            files,
+            included,
+            sanitized,
+            stripped_ext_count,
+        )
 
     def _collect_gtk4_export_files(
         self,
@@ -547,10 +569,15 @@ class ThemePackager:
         )
         installed_exts: tuple[str, ...] = ()
         missing_exts: tuple[str, ...] = ()
+        ext_settings_exts = 0
+        ext_settings_keys = 0
         if profile is not None:
             _check_archive_assets(profile, state)
             installed_exts, missing_exts = self._check_extension_deps(
                 profile.extensions, state
+            )
+            ext_settings_exts, ext_settings_keys = count_extension_settings(
+                profile.extension_settings
             )
         return ImportInspectionReport(
             archive_path=archive_path,
@@ -568,6 +595,8 @@ class ThemePackager:
             target_locked=target_locked,
             installed_extensions=installed_exts,
             missing_extensions=missing_exts,
+            extension_settings_extension_count=ext_settings_exts,
+            extension_settings_key_count=ext_settings_keys,
             errors=tuple(state.errors),
             warnings=tuple(state.warnings),
         )

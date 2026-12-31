@@ -35,6 +35,7 @@ from theme_craft.core.desktop_integration import (
     install_desktop_integration,
     uninstall_desktop_integration,
 )
+from theme_craft.core.extension_settings import capture_extension_settings
 from theme_craft.core.extensions_manager import ExtensionsManager
 from theme_craft.core.fs import exclusive_lock
 from theme_craft.core.gtk4_manager import Gtk4Manager
@@ -388,6 +389,7 @@ class ThemeCraftService:
         extensions = deduplicate_extensions_by_slot(
             enabled_managed_extensions(self._adapter)
         )
+        ext_settings = capture_extension_settings(self._adapter)
         profile = ThemeProfile(
             profile_id=profile_id,
             name=name,
@@ -396,6 +398,7 @@ class ThemeCraftService:
             layout=layout_from_values(values),
             gtk4=self._export_gtk4(self._profiles.profile_dir(profile_id)),
             extensions=extensions,
+            extension_settings=ext_settings,
         )
         stored = (
             self._profiles.update(profile)

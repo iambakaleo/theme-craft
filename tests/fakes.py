@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from theme_craft.adapters.base import CommandResult, CommandRunner
+from theme_craft.adapters.dconf_ini import (
+    format_dconf_load_payload,
+    parse_dconf_ini,
+)
+from theme_craft.adapters.gvariant import parse_gvariant
 from theme_craft.core.constants import (
+    ALLOWED_KEYS,
+    MANAGED_EXTENSION_DCONF_PREFIXES,
     ensure_archive_path_allowed,
+    ensure_extension_dconf_dir,
     ensure_key_allowed,
     ensure_managed_extension,
 )
 from theme_craft.errors import AdapterError
 from theme_craft.models.settings import SettingKey, SettingValue
+
+_ALLOWED_KEYS_BY_DCONF_PATH: dict[str, SettingKey] = {
+    key.dconf_path: key for key in ALLOWED_KEYS
+}
 
 DAILY_CLIPBOARD_EXT = "clipboard-indicator@tudmotu.com"
 DAILY_DING_EXT = "ding@rastersoft.com"
@@ -193,6 +205,12 @@ class FakeSystemAdapter:
         )
         self.disabled_extensions_dconf: list[str] = []
         self.dconf_dumps: dict[str, str] = dict(DEFAULT_DCONF_DUMPS)
+        self.extension_dconf_subtrees: dict[
+            str, dict[str, dict[str, str]]
+        ] = {}
+        self.dconf_load_calls: list[dict[str, dict[str, str]]] = []
+        self.dconf_load_payloads: list[str] = []
+        self.dconf_reset_calls: list[str] = []
         self.read_calls: list[AdapterCall] = []
         self.write_calls: list[AdapterCall] = []
         self.all_calls: list[AdapterCall] = []
@@ -234,6 +252,9 @@ class FakeSystemAdapter:
         self.write_calls.clear()
         self.all_calls.clear()
         self.batch_calls.clear()
+        self.dconf_load_calls.clear()
+        self.dconf_load_payloads.clear()
+        self.dconf_reset_calls.clear()
 
     def _record_read(self, method: str, target: str = "") -> None:
         """Record a read-only call and check fault rules."""
@@ -320,6 +341,73 @@ class FakeSystemAdapter:
         ensure_archive_path_allowed(path)
         self._record_read("dump_dconf_path", path)
         return self.dconf_dumps.get(path, "[/]\n")
+
+    def read_dconf_subtree(self, prefix: str) -> dict[str, dict[str, str]]:
+        """Return parsed managed-extension dconf subtree from memory."""
+        ensure_extension_dconf_dir(prefix)
+        self._record_read("read_dconf_subtree", prefix)
+        if prefix in self.extension_dconf_subtrees:
+            return {
+                section: dict(entries)
+                for section, entries in self.extension_dconf_subtrees[
+                    prefix
+                ].items()
+                if entries
+            }
+        if prefix in self.dconf_dumps:
+            return parse_dconf_ini(self.dconf_dumps[prefix])
+        return {}
+
+    def reset_dconf_subtree(self, prefix: str) -> None:
+        """Clear a managed-extension dconf subtree in memory."""
+        ensure_extension_dconf_dir(prefix)
+        self._record_write("reset_dconf_subtree", prefix)
+        self.dconf_reset_calls.append(prefix)
+        self.extension_dconf_subtrees.pop(prefix, None)
+        if prefix in self.dconf_dumps:
+            self.dconf_dumps[prefix] = "[/]\n"
+        for dconf_path, setting_key in _ALLOWED_KEYS_BY_DCONF_PATH.items():
+            if dconf_path.startswith(prefix):
+                self.settings[setting_key.key_id] = None
+
+    def load_dconf_tree(
+        self, sections: Mapping[str, Mapping[str, str]]
+    ) -> None:
+        """Validate and atomically apply a multi-section dconf tree."""
+        payload = format_dconf_load_payload(sections)
+        if not payload:
+            return
+        self._check_fault("load_dconf_tree", "/")
+        snapshot = {
+            section: dict(entries)
+            for section, entries in sections.items()
+            if entries
+        }
+        self.dconf_load_calls.append(snapshot)
+        self.dconf_load_payloads.append(payload)
+        for section, entries in snapshot.items():
+            for leaf_key, literal in entries.items():
+                full_path = f"/{section}/{leaf_key}"
+                self._mirror_subtree_entry(full_path, literal)
+                setting_key = _ALLOWED_KEYS_BY_DCONF_PATH.get(full_path)
+                if setting_key is not None:
+                    parsed = parse_gvariant(literal, setting_key.value_type)
+                    if parsed is not None:
+                        self.write_setting(setting_key, parsed)
+
+    def _mirror_subtree_entry(self, full_path: str, literal: str) -> None:
+        """Mirror a ``dconf load /`` key into ``extension_dconf_subtrees``."""
+        for prefix in MANAGED_EXTENSION_DCONF_PREFIXES:
+            if not full_path.startswith(prefix):
+                continue
+            rel = full_path[len(prefix) :]
+            if "/" in rel:
+                rel_section, leaf = rel.rsplit("/", 1)
+            else:
+                rel_section, leaf = "", rel
+            subtree = self.extension_dconf_subtrees.setdefault(prefix, {})
+            subtree.setdefault(rel_section, {})[leaf] = literal
+            return
 
     def list_installed_extensions(self) -> frozenset[str]:
         """Return installed extension UUIDs."""

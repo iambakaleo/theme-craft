@@ -49,6 +49,7 @@ from theme_craft.core.constants import (
     deduplicate_extensions_by_slot,
     ensure_key_allowed,
 )
+from theme_craft.core.extension_settings import capture_extension_settings
 from theme_craft.core.fs import atomic_write_json, read_json, utc_timestamp
 from theme_craft.core.manifest import MAX_DOCK_ICON_SIZE, MIN_DOCK_ICON_SIZE
 from theme_craft.core.paths import AppPaths
@@ -796,6 +797,7 @@ class VisualTweaker:
                 layout=layout_from_values(merged),
                 gtk4=source.gtk4,
                 extensions=exts,
+                extension_settings=capture_extension_settings(self._adapter),
             )
 
         live_values = read_appearance_settings(self._adapter)
@@ -815,6 +817,7 @@ class VisualTweaker:
             layout=layout_from_values(live_values),
             gtk4=Gtk4Assets(),
             extensions=self._extensions_for_clone(live_exts, overrides),
+            extension_settings=capture_extension_settings(self._adapter),
         )
 
     def _extensions_for_clone(
