@@ -47,6 +47,7 @@ where = ["src"]
     "data/desktop/*.svg",
     "data/desktop/*.in",
     "data/desktop/*.xml",
+    "data/i18n/*.json",
 ]
 
 # --------------------------------------------------------------------------

@@ -27,6 +27,7 @@ from theme_craft.ui.dialogs import (  # noqa: E402
     present_save_profile_dialog,
     prompt_missing_profile_extensions,
 )
+from theme_craft.ui.i18n import tr  # noqa: E402
 from theme_craft.ui.presenters import (  # noqa: E402
     ProfileRowViewModel,
     build_my_profiles_view,
@@ -48,15 +49,15 @@ class _MyProfilesPageController:
         self._row_buttons: list[tuple[Gtk.Button, bool]] = []
 
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self._save_btn = Gtk.Button(label="保存当前桌面为方案")
+        self._save_btn = Gtk.Button(label=tr("保存当前桌面为方案"))
         self._save_btn.add_css_class("suggested-action")
-        self._refresh_btn = Gtk.Button(label="刷新")
+        self._refresh_btn = Gtk.Button(label=tr("刷新"))
         self._select_all_btn = Gtk.Button(
-            label="全选",
+            label=tr("全选"),
             valign=Gtk.Align.CENTER,
         )
         self._select_all_btn.add_css_class("flat")
-        self._scope_expander = Adw.ExpanderRow(title="局部应用组件范围")
+        self._scope_expander = Adw.ExpanderRow(title=tr("局部应用组件范围"))
         self._profiles_host = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             vexpand=True,
@@ -64,7 +65,7 @@ class _MyProfilesPageController:
 
         self._build_layout()
         self._ctx.register_refresh(self.refresh)
-        self._ctx.runner.subscribe_busy(self._on_busy_changed)
+        self._ctx.register_page_busy(self._on_busy_changed)
         self.refresh()
 
     def _build_layout(self) -> None:
@@ -82,7 +83,7 @@ class _MyProfilesPageController:
             margin_end=12,
         )
         title_label = Gtk.Label(
-            label="管理并事务式切换桌面外观方案",
+            label=tr("管理并事务式切换桌面外观方案"),
             hexpand=True,
             xalign=0.0,
         )
@@ -91,7 +92,7 @@ class _MyProfilesPageController:
         toolbar.append(self._refresh_btn)
         toolbar.append(self._save_btn)
 
-        scope_group = Adw.PreferencesGroup(title="应用选项")
+        scope_group = Adw.PreferencesGroup(title=tr("应用选项"))
         self._scope_expander.add_suffix(self._select_all_btn)
         for choice in list_component_choices():
             switch_row = Adw.SwitchRow(
@@ -157,7 +158,7 @@ class _MyProfilesPageController:
     def _on_refresh_clicked(self, _button: Gtk.Button) -> None:
         """Reload profiles across all tabs and confirm via Toast."""
         self._ctx.refresh_all()
-        self._ctx.show_toast("已刷新主题方案列表")
+        self._ctx.show_toast(tr("已刷新主题方案列表"))
 
     def _on_save_clicked(self, _button: Gtk.Button) -> None:
         """Open the 'Save Current Desktop' form dialog."""
@@ -184,8 +185,10 @@ class _MyProfilesPageController:
             return
 
         group = Adw.PreferencesGroup(
-            title="已保存的主题方案",
-            description="点击「应用」按所选范围事务式切换；锁定方案禁止删除。",
+            title=tr("已保存的主题方案"),
+            description=tr(
+                "点击「应用」按所选范围事务式切换；锁定方案禁止删除。"
+            ),
         )
         for row_vm in view.rows:
             group.add(self._build_profile_row(row_vm))
@@ -207,13 +210,15 @@ class _MyProfilesPageController:
 
         if row_vm.missing_extensions:
             repair_btn = Gtk.Button(
-                label="补齐扩展",
+                label=tr("补齐扩展"),
                 valign=Gtk.Align.CENTER,
             )
             repair_btn.add_css_class("suggested-action")
             repair_btn.set_tooltip_text(
-                f"本机缺少 {len(row_vm.missing_extensions)} 项配套扩展，"
-                "点击一键下载安装"
+                tr(
+                    "本机缺少 {count} 项配套扩展，点击一键下载安装",
+                    count=len(row_vm.missing_extensions),
+                )
             )
             repair_btn.connect(
                 "clicked",
@@ -222,24 +227,24 @@ class _MyProfilesPageController:
             self._row_buttons.append((repair_btn, True))
             row.add_suffix(repair_btn)
 
-        apply_btn = Gtk.Button(label="应用", valign=Gtk.Align.CENTER)
+        apply_btn = Gtk.Button(label=tr("应用"), valign=Gtk.Align.CENTER)
         if not row_vm.is_active and row_vm.can_apply:
             apply_btn.add_css_class("suggested-action")
         apply_btn.connect(
             "clicked", lambda _b, vm=row_vm: self._on_apply_clicked(vm)
         )
 
-        export_btn = Gtk.Button(label="导出", valign=Gtk.Align.CENTER)
-        export_btn.set_tooltip_text("脱敏导出为 .utheme.zip 主题归档包")
+        export_btn = Gtk.Button(label=tr("导出"), valign=Gtk.Align.CENTER)
+        export_btn.set_tooltip_text(tr("脱敏导出为 .utheme.zip 主题归档包"))
         export_btn.connect(
             "clicked", lambda _b, vm=row_vm: self._on_export_clicked(vm)
         )
 
-        delete_btn = Gtk.Button(label="删除", valign=Gtk.Align.CENTER)
+        delete_btn = Gtk.Button(label=tr("删除"), valign=Gtk.Align.CENTER)
         if row_vm.can_delete:
             delete_btn.add_css_class("destructive-action")
         else:
-            delete_btn.set_tooltip_text("锁定方案受安全策略保护，禁止删除")
+            delete_btn.set_tooltip_text(tr("锁定方案受安全策略保护，禁止删除"))
         delete_btn.connect(
             "clicked", lambda _b, vm=row_vm: self._on_delete_clicked(vm)
         )
@@ -290,13 +295,16 @@ class _MyProfilesPageController:
                 )
                 return
             self._ctx.show_toast(
-                f"已应用方案「{row_vm.title}」"
-                f"（共执行 {report.executed_actions} 步）"
+                tr(
+                    "已应用方案「{title}」（共执行 {steps} 步）",
+                    title=row_vm.title,
+                    steps=report.executed_actions,
+                )
             )
             _check_missing()
 
         self._ctx.run_task(
-            f"正在应用方案「{row_vm.title}」",
+            tr("正在应用方案「{title}」", title=row_vm.title),
             _work,
             on_done=_done,
         )
@@ -322,11 +330,15 @@ class _MyProfilesPageController:
 
         def _done(report: ExportReport) -> None:
             self._ctx.show_toast(
-                f"已脱敏导出方案「{row_vm.title}」至 {report.output_path.name}"
+                tr(
+                    "已脱敏导出方案「{title}」至 {filename}",
+                    title=row_vm.title,
+                    filename=report.output_path.name,
+                )
             )
 
         self._ctx.run_task(
-            f"正在脱敏导出方案「{row_vm.title}」",
+            tr("正在脱敏导出方案「{title}」", title=row_vm.title),
             _work,
             on_done=_done,
         )
@@ -343,7 +355,7 @@ class _MyProfilesPageController:
             self._ctx.parent_widget,
             heading=confirm.heading,
             body=confirm.body,
-            confirm_label="确认删除",
+            confirm_label=tr("确认删除"),
             destructive=True,
             on_confirm=lambda: self._dispatch_delete(row_vm.profile_id),
         )
@@ -357,13 +369,21 @@ class _MyProfilesPageController:
         def _done(report: DeleteReport) -> None:
             if report.reverted_to_native:
                 self._ctx.show_toast(
-                    f"已先自动切回 Ubuntu 原生并删除方案「{profile_id}」"
+                    tr(
+                        "已先自动切回 Ubuntu 原生并删除方案「{profile_id}」",
+                        profile_id=profile_id,
+                    )
                 )
             else:
-                self._ctx.show_toast(f"已删除主题方案「{profile_id}」")
+                self._ctx.show_toast(
+                    tr(
+                        "已删除主题方案「{profile_id}」",
+                        profile_id=profile_id,
+                    )
+                )
 
         self._ctx.run_task(
-            f"正在删除方案「{profile_id}」",
+            tr("正在删除方案「{profile_id}」", profile_id=profile_id),
             _work,
             on_done=_done,
         )
@@ -409,10 +429,10 @@ def build_my_profiles_page(
 
 def _badge_css_class(badge: str) -> str:
     """Choose a semantic Libadwaita style class for ``badge``."""
-    if badge == "当前":
+    if badge == tr("当前"):
         return "accent"
-    if badge == "损坏":
+    if badge == tr("损坏"):
         return "error"
-    if badge.startswith("缺 "):
-        return "warning"
-    return "dim-label"
+    if badge == tr("锁定"):
+        return "dim-label"
+    return "warning"

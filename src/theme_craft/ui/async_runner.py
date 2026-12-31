@@ -67,6 +67,15 @@ class BackgroundTaskRunner:
         """
         self._listeners.append(listener)
 
+    def unsubscribe_busy(self, listener: BusyListener) -> None:
+        """Remove a previously registered busy-state listener if present.
+
+        Args:
+            listener: Listener callback to remove.
+        """
+        if listener in self._listeners:
+            self._listeners.remove(listener)
+
     def submit(
         self,
         label: str,

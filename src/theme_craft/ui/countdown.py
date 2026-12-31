@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from theme_craft.core.constants import NATIVE_PROFILE_ID
+from theme_craft.ui.i18n import tr
 
 DEFAULT_ROLLBACK_SECONDS = 15
 
@@ -234,11 +235,13 @@ class RollbackCountdownController:
         Returns:
             Localized prompt string showing ``remaining_seconds``.
         """
-        target = self._profile_id or "当前新主题"
-        return (
-            f"已应用主题方案「{target}」。\n"
-            f"若桌面显示正常请点击「保留更改」，否则将在 "
-            f"{self._remaining} 秒后自动回滚至切换前状态。"
+        target = self._profile_id or tr("当前新主题")
+        return tr(
+            "已应用主题方案「{target}」。\n"
+            "若桌面显示正常请点击「保留更改」，否则将在 "
+            "{seconds} 秒后自动回滚至切换前状态。",
+            target=target,
+            seconds=self._remaining,
         )
 
     def _trigger_rollback(self) -> CountdownSnapshot:

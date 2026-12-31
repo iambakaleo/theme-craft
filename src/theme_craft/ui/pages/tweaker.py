@@ -15,6 +15,7 @@ from theme_craft.core.service import ThemeCraftService  # noqa: E402
 from theme_craft.errors import ThemeCraftError  # noqa: E402
 from theme_craft.models import (  # noqa: E402
     ExtensionCleanReport,
+    ExtensionOwnership,
     ExtensionReconcileReport,
     ExtensionToggleReport,
     SettingValue,
@@ -29,6 +30,7 @@ from theme_craft.ui.dialogs import (  # noqa: E402
     present_extension_install_confirm_dialog,
     present_save_tweaks_as_dialog,
 )
+from theme_craft.ui.i18n import tr  # noqa: E402
 from theme_craft.ui.presenters import (  # noqa: E402
     DEFAULT_DEBOUNCE_MS,
     DebouncedBatcher,
@@ -94,31 +96,31 @@ class _TweakerPageController:
         self._dirty_title.add_css_class("heading")
         self._dirty_sub = Gtk.Label(xalign=0.0, wrap=True)
         self._dirty_sub.add_css_class("dim-label")
-        self._commit_btn = Gtk.Button(label="更新到当前方案")
+        self._commit_btn = Gtk.Button(label=tr("更新到当前方案"))
         self._commit_btn.add_css_class("suggested-action")
-        self._save_as_btn = Gtk.Button(label="另存为新方案")
-        self._discard_btn = Gtk.Button(label="放弃微调")
+        self._save_as_btn = Gtk.Button(label=tr("另存为新方案"))
+        self._discard_btn = Gtk.Button(label=tr("放弃微调"))
         self._discard_btn.add_css_class("destructive-action")
 
         self._blur_notice_row = Adw.ActionRow(
-            title="Blur my Shell 毛玻璃扩展提示",
+            title=tr("Blur my Shell 毛玻璃扩展提示"),
             visible=False,
         )
         self._blur_notice_row.set_use_markup(False)
         self._jump_blur_btn = Gtk.Button(
-            label="前往下方安装",
+            label=tr("前往下方安装"),
             valign=Gtk.Align.CENTER,
         )
         self._jump_blur_btn.add_css_class("suggested-action")
 
         self._mode_combo = Adw.ComboRow(
-            title="Dock 透明策略",
-            subtitle="切换原生默认、固定透明度或窗口最大化动态变实色",
+            title=tr("Dock 透明策略"),
+            subtitle=tr("切换原生默认、固定透明度或窗口最大化动态变实色"),
             model=Gtk.StringList.new(
                 [
-                    "原生默认 (DEFAULT)",
-                    "固定透明度 (FIXED)",
-                    "动态自适应 (DYNAMIC)",
+                    tr("原生默认 (DEFAULT)"),
+                    tr("固定透明度 (FIXED)"),
+                    tr("动态自适应 (DYNAMIC)"),
                 ]
             ),
         )
@@ -126,8 +128,8 @@ class _TweakerPageController:
             Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05
         )
         self._panel_blur_switch = Adw.SwitchRow(
-            title="顶栏毛玻璃模糊",
-            subtitle="开启顶栏背景高斯模糊或全透明管线",
+            title=tr("顶栏毛玻璃模糊"),
+            subtitle=tr("开启顶栏背景高斯模糊或全透明管线"),
         )
         self._panel_sigma_scale = Gtk.Scale.new_with_range(
             Gtk.Orientation.HORIZONTAL, 0.0, 100.0, 2.0
@@ -136,48 +138,50 @@ class _TweakerPageController:
             Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05
         )
         self._dock_blur_switch = Adw.SwitchRow(
-            title="Dock 毛玻璃模糊",
-            subtitle="为浮动 Dock 背板叠加亚克力高斯模糊",
+            title=tr("Dock 毛玻璃模糊"),
+            subtitle=tr("为浮动 Dock 背板叠加亚克力高斯模糊"),
         )
         self._dock_sigma_scale = Gtk.Scale.new_with_range(
             Gtk.Orientation.HORIZONTAL, 0.0, 100.0, 2.0
         )
 
         self._click_min_switch = Adw.SwitchRow(
-            title="点击图标最小化",
-            subtitle="点击已聚焦应用图标立即最小化或展开窗口预览",
+            title=tr("点击图标最小化"),
+            subtitle=tr("点击已聚焦应用图标立即最小化或展开窗口预览"),
         )
         self._island_switch = Adw.SwitchRow(
-            title="底部悬浮岛模式",
-            subtitle="取消通栏拉伸（extend-height=false）并停靠于屏幕底部居中",
+            title=tr("底部悬浮岛模式"),
+            subtitle=tr(
+                "取消通栏拉伸（extend-height=false）并停靠于屏幕底部居中"
+            ),
         )
         self._autohide_switch = Adw.SwitchRow(
-            title="智能避让隐藏",
-            subtitle="窗口靠近时自动收起 Dock，释放完整工作区高度",
+            title=tr("智能避让隐藏"),
+            subtitle=tr("窗口靠近时自动收起 Dock，释放完整工作区高度"),
         )
         self._visual_expander = Adw.ExpanderRow(
-            title="透明度与毛玻璃精细微调（200ms 防抖合并）",
+            title=tr("透明度与毛玻璃精细微调（200ms 防抖合并）"),
         )
         self._visual_expander.set_use_markup(False)
         self._visual_expander.set_expanded(False)
         self._dock_feel_expander = Adw.ExpanderRow(
-            title="Ubuntu Dock 痛点手感快捷开关",
+            title=tr("Ubuntu Dock 痛点手感快捷开关"),
         )
         self._dock_feel_expander.set_use_markup(False)
         self._dock_feel_expander.set_expanded(False)
         self._toggle_tweaks_btn = Gtk.Button(
-            label="展开全部",
+            label=tr("展开全部"),
             valign=Gtk.Align.CENTER,
         )
         self._toggle_tweaks_btn.add_css_class("flat")
 
         self._reconcile_row = Adw.ActionRow(
-            title="Wayland 待生效扩展队列",
+            title=tr("Wayland 待生效扩展队列"),
             visible=False,
         )
         self._reconcile_row.set_use_markup(False)
         self._reconcile_btn = Gtk.Button(
-            label="同步启用",
+            label=tr("同步启用"),
             valign=Gtk.Align.CENTER,
         )
         self._extensions_host = Gtk.Box(
@@ -188,8 +192,14 @@ class _TweakerPageController:
 
         self._assemble()
         self._ctx.register_refresh(self.refresh)
-        self._ctx.runner.subscribe_busy(self._on_busy_changed)
+        self._ctx.register_cleanup(self._cleanup)
+        self._ctx.register_page_busy(self._on_busy_changed)
         self.refresh()
+
+    def _cleanup(self) -> None:
+        """Cancel pending 200ms debounce timers before UI hot-reload."""
+        self._batcher.cancel()
+        self._deferred_batch.clear()
 
     def _assemble(self) -> None:
         """Assemble the dirty bar, upper visual controls and lower manager."""
@@ -234,8 +244,8 @@ class _TweakerPageController:
     def _build_presets_group(self) -> Adw.PreferencesGroup:
         """Build the TranslucentTB-inspired one-click visual preset group."""
         group = Adw.PreferencesGroup(
-            title="仿 TranslucentTB 视觉预设",
-            description=(
+            title=tr("仿 TranslucentTB 视觉预设"),
+            description=tr(
                 "单次 dconf load 原子下发，防止 GNOME Shell 高频重排冻结。"
             ),
         )
@@ -260,8 +270,10 @@ class _TweakerPageController:
             self._preset_buttons.append(btn)
             flow.append(btn)
         host_row = Adw.ActionRow(
-            title="一键切换顶栏与 Dock 材质风格",
-            subtitle="原生默认 / 全透明 / 毛玻璃亚克力 / 窗口最大化动态自适应",
+            title=tr("一键切换顶栏与 Dock 材质风格"),
+            subtitle=tr(
+                "原生默认 / 全透明 / 毛玻璃亚克力 / 窗口最大化动态自适应"
+            ),
         )
         host_row.set_use_markup(False)
         group.add(host_row)
@@ -271,8 +283,8 @@ class _TweakerPageController:
     def _build_tweaks_accordion_group(self) -> Adw.PreferencesGroup:
         """Build collapsible expanders for sliders and Dock feel switches."""
         group = Adw.PreferencesGroup(
-            title="精细微调与 Dock 手感",
-            description=(
+            title=tr("精细微调与 Dock 手感"),
+            description=tr(
                 "默认收起以兼顾首屏预设与托管扩展管理；"
                 "拖动滑块将在 200ms 静默窗口后原子合并写入。"
             ),
@@ -282,8 +294,8 @@ class _TweakerPageController:
         self._visual_expander.add_row(self._mode_combo)
         self._visual_expander.add_row(
             _make_scale_row(
-                "Dock 背景不透明度",
-                "0.00 为全透明，1.00 为完全不透明",
+                tr("Dock 背景不透明度"),
+                tr("0.00 为全透明，1.00 为完全不透明"),
                 self._opacity_scale,
                 digits=2,
             )
@@ -291,16 +303,16 @@ class _TweakerPageController:
         self._visual_expander.add_row(self._panel_blur_switch)
         self._visual_expander.add_row(
             _make_scale_row(
-                "顶栏毛玻璃模糊半径 (Sigma)",
-                "0 为无模糊全透，建议亚克力区间 20–45",
+                tr("顶栏毛玻璃模糊半径 (Sigma)"),
+                tr("0 为无模糊全透，建议亚克力区间 20–45"),
                 self._panel_sigma_scale,
                 digits=0,
             )
         )
         self._visual_expander.add_row(
             _make_scale_row(
-                "顶栏毛玻璃亮度",
-                "调节顶栏模糊层透光亮度（0.00–1.00）",
+                tr("顶栏毛玻璃亮度"),
+                tr("调节顶栏模糊层透光亮度（0.00–1.00）"),
                 self._panel_bright_scale,
                 digits=2,
             )
@@ -308,8 +320,8 @@ class _TweakerPageController:
         self._visual_expander.add_row(self._dock_blur_switch)
         self._visual_expander.add_row(
             _make_scale_row(
-                "Dock 毛玻璃模糊半径 (Sigma)",
-                "调节 Dock 背板高斯模糊半径（0–100）",
+                tr("Dock 毛玻璃模糊半径 (Sigma)"),
+                tr("调节 Dock 背板高斯模糊半径（0–100）"),
                 self._dock_sigma_scale,
                 digits=0,
             )
@@ -425,7 +437,9 @@ class _TweakerPageController:
         def _done(_report: TweakApplyReport) -> None:
             return None
 
-        self._ctx.run_task("正在原子应用实时视觉微调", _work, on_done=_done)
+        self._ctx.run_task(
+            tr("正在原子应用实时视觉微调"), _work, on_done=_done
+        )
 
     def refresh(self) -> None:
         """Sync dirty banner, sliders/switches and extension cards."""
@@ -487,7 +501,7 @@ class _TweakerPageController:
             and self._dock_feel_expander.get_expanded()
         )
         self._toggle_tweaks_btn.set_label(
-            "收起全部" if both_open else "展开全部"
+            tr("收起全部") if both_open else tr("展开全部")
         )
 
     def _rebuild_extensions_section(self, vm: TweakerPageViewModel) -> None:
@@ -497,19 +511,21 @@ class _TweakerPageController:
             self._extensions_host.remove(child)
 
         group = Adw.PreferencesGroup(
-            title="托管扩展管理（共 12 项白名单池）",
-            description=(
+            title=tr("托管扩展管理（共 12 项白名单池）"),
+            description=tr(
                 "标注功能互斥槽位与安装来源所有权；系统预装或用户自装扩展"
                 "受账本保护，清除时仅停用并重置配置，绝不强删磁盘文件。"
             ),
         )
         if vm.pending_count > 0:
             reconcile_row = Adw.ActionRow(
-                title="Wayland 待重登生效队列",
+                title=tr("Wayland 待重登生效队列"),
                 subtitle=vm.reconcile_subtitle,
             )
             reconcile_row.set_use_markup(False)
-            sync_btn = Gtk.Button(label="同步启用", valign=Gtk.Align.CENTER)
+            sync_btn = Gtk.Button(
+                label=tr("同步启用"), valign=Gtk.Align.CENTER
+            )
             sync_btn.add_css_class("suggested-action")
             sync_btn.connect("clicked", self._on_reconcile_clicked)
             self._ext_buttons.append((sync_btn, True))
@@ -540,7 +556,9 @@ class _TweakerPageController:
             row.add_suffix(badge)
 
         if row_vm.can_install:
-            inst_btn = Gtk.Button(label="一键安装", valign=Gtk.Align.CENTER)
+            inst_btn = Gtk.Button(
+                label=tr("一键安装"), valign=Gtk.Align.CENTER
+            )
             inst_btn.add_css_class("suggested-action")
             inst_btn.connect(
                 "clicked",
@@ -563,7 +581,7 @@ class _TweakerPageController:
             clean_btn = Gtk.Button(
                 label=row_vm.clean_label, valign=Gtk.Align.CENTER
             )
-            if row_vm.clean_label == "卸载清除":
+            if row_vm.ownership is ExtensionOwnership.TOOL:
                 clean_btn.add_css_class("destructive-action")
             clean_btn.connect(
                 "clicked",
@@ -581,10 +599,14 @@ class _TweakerPageController:
             return self._ctx.service.apply_tweak_preset(preset)
 
         def _done(_report: TweakApplyReport) -> None:
-            self._ctx.show_toast(f"已应用视觉预设：{preset.value}")
+            self._ctx.show_toast(
+                tr("已应用视觉预设：{preset}", preset=preset.value)
+            )
 
         self._ctx.run_task(
-            f"正在应用视觉预设「{preset.value}」", _work, on_done=_done
+            tr("正在应用视觉预设「{preset}」", preset=preset.value),
+            _work,
+            on_done=_done,
         )
 
     def _on_commit_clicked(self, _button: Gtk.Button) -> None:
@@ -595,9 +617,11 @@ class _TweakerPageController:
             return self._ctx.service.commit_tweaks_to_active()
 
         def _done(profile: ThemeProfile) -> None:
-            self._ctx.show_toast(f"已将微调保存至当前方案「{profile.name}」")
+            self._ctx.show_toast(
+                tr("已将微调保存至当前方案「{name}」", name=profile.name)
+            )
 
-        self._ctx.run_task("正在将微调合入当前方案", _work, on_done=_done)
+        self._ctx.run_task(tr("正在将微调合入当前方案"), _work, on_done=_done)
 
     def _on_save_as_clicked(self, _button: Gtk.Button) -> None:
         """Open the 'Save Tweaks As New Profile' modal dialog."""
@@ -615,15 +639,19 @@ class _TweakerPageController:
                 return self._ctx.service.discard_tweaks()
 
             def _done(_report: TweakDiscardReport) -> None:
-                self._ctx.show_toast("已放弃未保存微调并恢复基线外观")
+                self._ctx.show_toast(tr("已放弃未保存微调并恢复基线外观"))
 
-            self._ctx.run_task("正在批量还原基线外观", _work, on_done=_done)
+            self._ctx.run_task(
+                tr("正在批量还原基线外观"), _work, on_done=_done
+            )
 
         present_confirm_dialog(
             self._ctx.parent_widget,
-            heading="确认放弃当前未保存的视觉微调？",
-            body="将按微调前记录的基线值批量原子还原桌面外观，并清空覆盖层。",
-            confirm_label="放弃并还原",
+            heading=tr("确认放弃当前未保存的视觉微调？"),
+            body=tr(
+                "将按微调前记录的基线值批量原子还原桌面外观，并清空覆盖层。"
+            ),
+            confirm_label=tr("放弃并还原"),
             destructive=True,
             on_confirm=_dispatch,
         )
@@ -657,10 +685,12 @@ class _TweakerPageController:
         def _done(report: ExtensionToggleReport) -> None:
             self._ctx.show_toast(report.message)
 
-        verb = "启用" if desired else "停用"
-        self._ctx.run_task(
-            f"正在{verb}扩展「{row_vm.display_name}」", _work, on_done=_done
+        label = (
+            tr("正在启用扩展「{name}」", name=row_vm.display_name)
+            if desired
+            else tr("正在停用扩展「{name}」", name=row_vm.display_name)
         )
+        self._ctx.run_task(label, _work, on_done=_done)
 
     def _on_clean_extension(
         self, row_vm: ManagedExtensionRowViewModel
@@ -676,7 +706,7 @@ class _TweakerPageController:
                 self._ctx.show_toast(report.message, timeout=5)
 
             self._ctx.run_task(
-                f"正在安全清除扩展「{row_vm.display_name}」",
+                tr("正在安全清除扩展「{name}」", name=row_vm.display_name),
                 _work,
                 on_done=_done,
             )
@@ -699,14 +729,17 @@ class _TweakerPageController:
         def _done(report: ExtensionReconcileReport) -> None:
             if report.enabled:
                 self._ctx.show_toast(
-                    f"已激活 {len(report.enabled)} 项待生效扩展"
+                    tr(
+                        "已激活 {count} 项待生效扩展",
+                        count=len(report.enabled),
+                    )
                 )
             else:
                 self._ctx.show_toast(
-                    "队列中的扩展尚未被 GNOME Shell 加载，请先注销重登"
+                    tr("队列中的扩展尚未被 GNOME Shell 加载，请先注销重登")
                 )
 
-        self._ctx.run_task("正在同步待生效托管扩展", _work, on_done=_done)
+        self._ctx.run_task(tr("正在同步待生效托管扩展"), _work, on_done=_done)
 
     def _on_busy_changed(self, is_busy: bool, _label: str) -> None:
         """Update sensitivity and flush any deferred slider updates."""

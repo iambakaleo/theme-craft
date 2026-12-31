@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 _MAX_URL_LENGTH = 1024
 _MIN_VISIBLE_CHAR = 33
 _ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_ALLOWED_UI_LANGUAGES: frozenset[str] = frozenset({"auto", "zh_CN", "en_US"})
 _ALLOWED_SETTINGS_FIELDS: frozenset[str] = frozenset(
     {
         "schema_version",
@@ -37,8 +38,18 @@ _ALLOWED_SETTINGS_FIELDS: frozenset[str] = frozenset(
         "catalog_url",
         "proxy_url",
         "crash_logging_enabled",
+        "ui_language",
     }
 )
+
+
+def normalize_ui_language_setting(raw_language: object) -> str:
+    """Normalize ``ui_language`` into ``auto``, ``zh_CN`` or ``en_US``."""
+    if isinstance(raw_language, str):
+        cleaned = raw_language.strip()
+        if cleaned in _ALLOWED_UI_LANGUAGES:
+            return cleaned
+    return "auto"
 
 
 def _split_clean_url(raw_url: str, *, field_label: str) -> SplitResult:
@@ -187,12 +198,14 @@ def validate_app_settings(settings: AppSettings) -> AppSettings:
         allow_empty=(source is StoreSource.BUILTIN),
     )
     proxy_url = validate_proxy_url(settings.proxy_url)
+    ui_language = normalize_ui_language_setting(settings.ui_language)
     return AppSettings(
         schema_version=SETTINGS_SCHEMA_VERSION,
         store_source=source,
         catalog_url=catalog_url,
         proxy_url=proxy_url,
         crash_logging_enabled=settings.crash_logging_enabled,
+        ui_language=ui_language,
     )
 
 
@@ -222,6 +235,7 @@ def parse_settings_dict(data: object) -> AppSettings:
     raw_catalog = data.get("catalog_url", "")
     raw_proxy = data.get("proxy_url", "")
     raw_crash = data.get("crash_logging_enabled", False)
+    raw_language = data.get("ui_language", "auto")
     if not (
         isinstance(raw_source, str)
         and isinstance(raw_catalog, str)
@@ -242,6 +256,7 @@ def parse_settings_dict(data: object) -> AppSettings:
             catalog_url=raw_catalog,
             proxy_url=raw_proxy,
             crash_logging_enabled=raw_crash,
+            ui_language=normalize_ui_language_setting(raw_language),
         )
     )
 
@@ -261,6 +276,7 @@ def serialize_settings(settings: AppSettings) -> dict[str, object]:
         "catalog_url": settings.catalog_url,
         "proxy_url": settings.proxy_url,
         "crash_logging_enabled": settings.crash_logging_enabled,
+        "ui_language": settings.ui_language,
     }
 
 
@@ -324,6 +340,7 @@ class SettingsStore:
         proxy_url: str | None = None,
         clear_proxy: bool = False,
         crash_logging_enabled: bool | None = None,
+        ui_language: str | None = None,
     ) -> AppSettings:
         """Partially update persisted store and diagnostic settings atomically.
 
@@ -334,6 +351,8 @@ class SettingsStore:
             clear_proxy: Reset ``proxy_url`` to ``""`` when ``True``.
             crash_logging_enabled: Enable or disable local sanitized crash
                 logs when not ``None``.
+            ui_language: GUI language preference (``auto``, ``zh_CN``,
+                ``en_US``) when not ``None``.
 
         Returns:
             Updated and persisted :class:`AppSettings`.
@@ -360,6 +379,11 @@ class SettingsStore:
             if crash_logging_enabled is None
             else crash_logging_enabled
         )
+        next_language = (
+            current.ui_language
+            if ui_language is None
+            else normalize_ui_language_setting(ui_language)
+        )
         return self.save(
             AppSettings(
                 schema_version=SETTINGS_SCHEMA_VERSION,
@@ -367,6 +391,7 @@ class SettingsStore:
                 catalog_url=next_catalog,
                 proxy_url=next_proxy,
                 crash_logging_enabled=next_crash,
+                ui_language=next_language,
             )
         )
 
