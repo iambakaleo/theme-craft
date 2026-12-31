@@ -32,6 +32,7 @@ from theme_craft.ui.countdown import (  # noqa: E402
     DEFAULT_ROLLBACK_SECONDS,
     RollbackCountdownController,
 )
+from theme_craft.ui.i18n import tr  # noqa: E402
 from theme_craft.ui.presenters import (  # noqa: E402
     ExtensionInstallConfirmViewModel,
     ImportPreflightViewModel,
@@ -56,7 +57,7 @@ def present_confirm_dialog(
     heading: str,
     body: str,
     confirm_label: str,
-    cancel_label: str = "取消",
+    cancel_label: str | None = None,
     destructive: bool = False,
     extra_child: Gtk.Widget | None = None,
     on_confirm: Callable[[], None],
@@ -76,7 +77,10 @@ def present_confirm_dialog(
     dialog = Adw.AlertDialog(heading=heading, body=body)
     if extra_child is not None:
         dialog.set_extra_child(extra_child)
-    dialog.add_response("cancel", cancel_label)
+    dialog.add_response(
+        "cancel",
+        tr("取消") if cancel_label is None else cancel_label,
+    )
     dialog.add_response("confirm", confirm_label)
     appearance = (
         Adw.ResponseAppearance.DESTRUCTIVE
@@ -110,15 +114,17 @@ class _SaveProfileDialogState:
             row.profile_id for row in existing_rows if row.is_locked
         }
         self.dialog = Adw.Dialog(
-            title="保存当前桌面为方案",
+            title=tr("保存当前桌面为方案"),
             content_width=460,
         )
-        self.id_row = Adw.EntryRow(title="方案 ID（小写字母、数字、连字符）")
-        self.name_row = Adw.EntryRow(title="显示名称")
-        self.desc_row = Adw.EntryRow(title="方案描述（可选）")
+        self.id_row = Adw.EntryRow(
+            title=tr("方案 ID（小写字母、数字、连字符）")
+        )
+        self.name_row = Adw.EntryRow(title=tr("显示名称"))
+        self.desc_row = Adw.EntryRow(title=tr("方案描述（可选）"))
         self.update_row = Adw.SwitchRow(
-            title="覆盖更新已有自定义方案",
-            subtitle="仅可覆盖非锁定自定义方案；原生基线不可覆盖",
+            title=tr("覆盖更新已有自定义方案"),
+            subtitle=tr("仅可覆盖非锁定自定义方案；原生基线不可覆盖"),
         )
         self.error_label = Gtk.Label(
             wrap=True,
@@ -127,13 +133,13 @@ class _SaveProfileDialogState:
             margin_top=8,
         )
         self.error_label.add_css_class("error")
-        self.save_button = Gtk.Button(label="保存")
+        self.save_button = Gtk.Button(label=tr("保存"))
         self.save_button.add_css_class("suggested-action")
         self._assemble()
 
     def _assemble(self) -> None:
         """Wire the header bar, form group and input change listeners."""
-        cancel_btn = Gtk.Button(label="取消")
+        cancel_btn = Gtk.Button(label=tr("取消"))
         cancel_btn.connect("clicked", lambda _btn: self.dialog.close())
         self.save_button.connect("clicked", self._on_save_clicked)
 
@@ -142,7 +148,9 @@ class _SaveProfileDialogState:
         header.pack_end(self.save_button)
 
         group = Adw.PreferencesGroup(
-            description="仅采集外观白名单键值、托管扩展开关与受管 GTK4 资产。"
+            description=tr(
+                "仅采集外观白名单键值、托管扩展开关与受管 GTK4 资产。"
+            )
         )
         group.add(self.id_row)
         group.add(self.name_row)
@@ -171,7 +179,12 @@ class _SaveProfileDialogState:
         candidate = self.id_row.get_text().strip()
         if candidate in self._locked_ids:
             self.save_button.set_sensitive(False)
-            self._set_error(f"方案「{candidate}」已锁定，不可创建或覆盖。")
+            self._set_error(
+                tr(
+                    "方案「{profile_id}」已锁定，不可创建或覆盖。",
+                    profile_id=candidate,
+                )
+            )
             return
         self.save_button.set_sensitive(True)
         self.error_label.set_visible(False)
@@ -212,13 +225,26 @@ class _SaveProfileDialogState:
             )
 
         def _done(profile: ThemeProfile) -> None:
-            verb = "已更新" if request.update else "已保存"
-            self._ctx.show_toast(
-                f"{verb}主题方案「{profile.name}」（{profile.profile_id}）"
+            msg = (
+                tr(
+                    "已更新主题方案「{name}」（{profile_id}）",
+                    name=profile.name,
+                    profile_id=profile.profile_id,
+                )
+                if request.update
+                else tr(
+                    "已保存主题方案「{name}」（{profile_id}）",
+                    name=profile.name,
+                    profile_id=profile.profile_id,
+                )
             )
+            self._ctx.show_toast(msg)
 
         self._ctx.run_task(
-            f"正在保存主题方案「{request.profile_id}」",
+            tr(
+                "正在保存主题方案「{profile_id}」",
+                profile_id=request.profile_id,
+            ),
             _work,
             on_done=_done,
         )
@@ -265,14 +291,14 @@ class _CountdownDialogSession:
     def _build_dialog(self) -> Adw.AlertDialog:
         """Construct the confirmation ``Adw.AlertDialog``."""
         dialog = Adw.AlertDialog(
-            heading="确认保留当前主题更改？",
+            heading=tr("确认保留当前主题更改？"),
             body=self.controller.format_message(),
         )
-        dialog.add_response("rollback", "立即恢复")
+        dialog.add_response("rollback", tr("立即恢复"))
         dialog.set_response_appearance(
             "rollback", Adw.ResponseAppearance.DESTRUCTIVE
         )
-        dialog.add_response("keep", "保留更改")
+        dialog.add_response("keep", tr("保留更改"))
         dialog.set_response_appearance(
             "keep", Adw.ResponseAppearance.SUGGESTED
         )
@@ -321,7 +347,12 @@ class _CountdownDialogSession:
 
     def _on_keep_confirmed(self) -> None:
         """Notify the user that the newly applied theme was kept."""
-        self._ctx.show_toast(f"已保留主题方案「{self._profile_id}」")
+        self._ctx.show_toast(
+            tr(
+                "已保留主题方案「{profile_id}」",
+                profile_id=self._profile_id,
+            )
+        )
         if self._on_keep_callback is not None:
             schedule_on_gtk_main(self._on_keep_callback)
 
@@ -331,12 +362,15 @@ class _CountdownDialogSession:
         def _done(report: SwitchReport) -> None:
             target = report.plan.profile_id
             self._ctx.show_toast(
-                f"已自动回滚并恢复切换前状态（目标：{target}）",
+                tr(
+                    "已自动回滚并恢复切换前状态（目标：{target}）",
+                    target=target,
+                ),
                 timeout=5,
             )
 
         self._ctx.run_task(
-            "正在回滚并恢复切换前桌面状态",
+            tr("正在回滚并恢复切换前桌面状态"),
             self._ctx.service.rollback,
             on_done=_done,
         )
@@ -379,7 +413,7 @@ def _resolve_parent_window(widget: Gtk.Widget) -> Gtk.Window | None:
 def _build_utheme_filter_store() -> tuple[Gio.ListStore, Gtk.FileFilter]:
     """Build a ``Gio.ListStore`` with the ``.utheme.zip`` file filter."""
     utheme_filter = Gtk.FileFilter()
-    utheme_filter.set_name("Theme Craft 主题包 (*.utheme.zip)")
+    utheme_filter.set_name(tr("Theme Craft 主题包 (*.utheme.zip)"))
     utheme_filter.add_pattern("*.utheme.zip")
     utheme_filter.add_pattern("*.zip")
     store = Gio.ListStore.new(Gtk.FileFilter)
@@ -403,7 +437,7 @@ def choose_export_archive_path(
     """
     filters, default_filter = _build_utheme_filter_store()
     dialog = Gtk.FileDialog(
-        title=f"脱敏导出主题方案「{title}」",
+        title=tr("脱敏导出主题方案「{title}」", title=title),
         initial_name=default_export_filename(profile_id),
     )
     dialog.set_filters(filters)
@@ -432,7 +466,7 @@ def choose_import_archive_path(
         on_chosen: Callback invoked on the GTK main loop with the chosen path.
     """
     filters, default_filter = _build_utheme_filter_store()
-    dialog = Gtk.FileDialog(title="选择本地主题归档包（.utheme.zip）")
+    dialog = Gtk.FileDialog(title=tr("选择本地主题归档包（.utheme.zip）"))
     dialog.set_filters(filters)
     dialog.set_default_filter(default_filter)
 
@@ -472,17 +506,17 @@ class _ImportPreflightDialogState:
             report, self._existing
         )
         self.dialog = Adw.Dialog(
-            title="主题包导入安全预检报告",
+            title=tr("主题包导入安全预检报告"),
             content_width=520,
         )
         self.dialog.connect("closed", self._on_dialog_closed)
         self.id_row = Adw.EntryRow(
-            title="导入目标方案 ID",
+            title=tr("导入目标方案 ID"),
             text=self._vm.initial_profile_id,
         )
         self.overwrite_row = Adw.SwitchRow(
-            title="允许覆盖同名自定义方案",
-            subtitle="仅对非锁定方案生效；原生基线不可覆盖",
+            title=tr("允许覆盖同名自定义方案"),
+            subtitle=tr("仅对非锁定方案生效；原生基线不可覆盖"),
             active=False,
         )
         self.feedback_label = Gtk.Label(
@@ -492,7 +526,7 @@ class _ImportPreflightDialogState:
             margin_top=4,
         )
         self.confirm_button = Gtk.Button(
-            label="确认导入",
+            label=tr("确认导入"),
             sensitive=self._vm.can_confirm,
         )
         self.confirm_button.add_css_class("suggested-action")
@@ -502,7 +536,7 @@ class _ImportPreflightDialogState:
 
     def _assemble(self) -> None:
         """Construct header bar, metadata, security status and target form."""
-        cancel_btn = Gtk.Button(label="取消")
+        cancel_btn = Gtk.Button(label=tr("取消"))
         cancel_btn.connect("clicked", lambda _btn: self.dialog.close())
         self.confirm_button.connect("clicked", self._on_confirm_clicked)
 
@@ -538,14 +572,17 @@ class _ImportPreflightDialogState:
     def _build_metadata_group(self) -> Adw.PreferencesGroup:
         """Build the package metadata summary group."""
         group = Adw.PreferencesGroup(
-            title="主题包元信息",
-            description=f"归档文件：{self._vm.archive_name}",
+            title=tr("主题包元信息"),
+            description=tr("归档文件：{name}", name=self._vm.archive_name),
         )
         for title, subtitle in (
-            ("方案名称与版本", f"{self._vm.name} (v{self._vm.version})"),
-            ("作者", self._vm.author),
-            ("描述", self._vm.description),
-            ("预计解压规模", self._vm.size_summary),
+            (
+                tr("方案名称与版本"),
+                f"{self._vm.name} (v{self._vm.version})",
+            ),
+            (tr("作者"), self._vm.author),
+            (tr("描述"), self._vm.description),
+            (tr("预计解压规模"), self._vm.size_summary),
         ):
             row = Adw.ActionRow(title=title, subtitle=subtitle)
             row.set_use_markup(False)
@@ -554,9 +591,9 @@ class _ImportPreflightDialogState:
 
     def _build_security_group(self) -> Adw.PreferencesGroup:
         """Build the security check status, blockers and extension group."""
-        group = Adw.PreferencesGroup(title="安全预检与依赖检查")
+        group = Adw.PreferencesGroup(title=tr("安全预检与依赖检查"))
         status_row = Adw.ActionRow(
-            title=f"安全状态：{self._vm.status_badge}",
+            title=tr("安全状态：{badge}", badge=self._vm.status_badge),
             subtitle=self._vm.status_summary,
         )
         status_row.set_use_markup(False)
@@ -567,7 +604,7 @@ class _ImportPreflightDialogState:
         group.add(status_row)
 
         for reason in self._vm.blocking_reasons:
-            err_row = Adw.ActionRow(title="拦截原因", subtitle=reason)
+            err_row = Adw.ActionRow(title=tr("拦截原因"), subtitle=reason)
             err_row.set_use_markup(False)
             err_row.add_css_class("error")
             group.add(err_row)
@@ -575,8 +612,11 @@ class _ImportPreflightDialogState:
         if self._vm.missing_extensions:
             count = len(self._vm.missing_extensions)
             expander = Adw.ExpanderRow(
-                title=f"本机未安装的托管扩展（共 {count} 项，应用时自动跳过）",
-                subtitle="导入后可在「我的方案」或「主题商店」一键补齐",
+                title=tr(
+                    "本机未安装的托管扩展（共 {count} 项，应用时自动跳过）",
+                    count=count,
+                ),
+                subtitle=tr("导入后可在「我的方案」或「主题商店」一键补齐"),
             )
             expander.set_use_markup(False)
             expander.set_expanded(True)
@@ -587,7 +627,7 @@ class _ImportPreflightDialogState:
             group.add(expander)
 
         for warn in self._vm.warnings:
-            warn_row = Adw.ActionRow(title="预检提示", subtitle=warn)
+            warn_row = Adw.ActionRow(title=tr("预检提示"), subtitle=warn)
             warn_row.set_use_markup(False)
             group.add(warn_row)
         return group
@@ -595,8 +635,8 @@ class _ImportPreflightDialogState:
     def _build_target_group(self) -> Adw.PreferencesGroup:
         """Build the editable target ID and overwrite option group."""
         group = Adw.PreferencesGroup(
-            title="导入目标设置",
-            description="若与本地已有方案重名，可直接修改为新的方案 ID。",
+            title=tr("导入目标设置"),
+            description=tr("若与本地已有方案重名，可直接修改为新的方案 ID。"),
         )
         self.id_row.connect("changed", lambda _e: self._revalidate_live())
         self.overwrite_row.connect(
@@ -671,16 +711,28 @@ class _ImportPreflightDialogState:
                 self._run_cleanup_once()
 
         def _done(imported: ImportReport) -> None:
-            verb = "已覆盖导入" if imported.overwritten else "已导入"
-            self._ctx.show_toast(
-                f"{verb}主题方案「{imported.profile.name}」"
-                f"（{imported.profile.profile_id}）"
+            msg = (
+                tr(
+                    "已覆盖导入主题方案「{name}」（{profile_id}）",
+                    name=imported.profile.name,
+                    profile_id=imported.profile.profile_id,
+                )
+                if imported.overwritten
+                else tr(
+                    "已导入主题方案「{name}」（{profile_id}）",
+                    name=imported.profile.name,
+                    profile_id=imported.profile.profile_id,
+                )
             )
+            self._ctx.show_toast(msg)
             if self._on_imported is not None:
                 self._on_imported(imported)
 
         started = self._ctx.run_task(
-            f"正在安全导入主题方案「{request.target_id}」",
+            tr(
+                "正在安全导入主题方案「{target_id}」",
+                target_id=request.target_id,
+            ),
             _work,
             on_done=_done,
         )
@@ -731,12 +783,14 @@ class _SaveTweaksAsDialogState:
             row.profile_id for row in existing_rows if row.is_locked
         }
         self.dialog = Adw.Dialog(
-            title="将微调另存为新主题方案",
+            title=tr("将微调另存为新主题方案"),
             content_width=460,
         )
-        self.id_row = Adw.EntryRow(title="新方案 ID（小写字母、数字、连字符）")
-        self.name_row = Adw.EntryRow(title="显示名称")
-        self.desc_row = Adw.EntryRow(title="方案描述（可选）")
+        self.id_row = Adw.EntryRow(
+            title=tr("新方案 ID（小写字母、数字、连字符）")
+        )
+        self.name_row = Adw.EntryRow(title=tr("显示名称"))
+        self.desc_row = Adw.EntryRow(title=tr("方案描述（可选）"))
         self.error_label = Gtk.Label(
             wrap=True,
             xalign=0.0,
@@ -744,13 +798,13 @@ class _SaveTweaksAsDialogState:
             margin_top=8,
         )
         self.error_label.add_css_class("error")
-        self.save_button = Gtk.Button(label="另存并激活")
+        self.save_button = Gtk.Button(label=tr("另存并激活"))
         self.save_button.add_css_class("suggested-action")
         self._assemble()
 
     def _assemble(self) -> None:
         """Construct header bar and form inputs."""
-        cancel_btn = Gtk.Button(label="取消")
+        cancel_btn = Gtk.Button(label=tr("取消"))
         cancel_btn.connect("clicked", lambda _btn: self.dialog.close())
         self.save_button.connect("clicked", self._on_save_clicked)
 
@@ -759,7 +813,7 @@ class _SaveTweaksAsDialogState:
         header.pack_end(self.save_button)
 
         group = Adw.PreferencesGroup(
-            description=(
+            description=tr(
                 "以当前基线方案叠加上未保存的视觉微调创建全新方案，"
                 "原基线方案（如 Ubuntu 原生）保持完好无损。"
             )
@@ -791,7 +845,10 @@ class _SaveTweaksAsDialogState:
         if candidate in self._locked_ids:
             self.save_button.set_sensitive(False)
             self.error_label.set_label(
-                f"方案「{candidate}」已锁定，不可覆盖。"
+                tr(
+                    "方案「{profile_id}」已锁定，不可覆盖。",
+                    profile_id=candidate,
+                )
             )
             self.error_label.set_visible(True)
             return
@@ -826,11 +883,18 @@ class _SaveTweaksAsDialogState:
 
         def _done(profile: ThemeProfile) -> None:
             self._ctx.show_toast(
-                f"已另存并激活新方案「{profile.name}」（{profile.profile_id}）"
+                tr(
+                    "已另存并激活新方案「{name}」（{profile_id}）",
+                    name=profile.name,
+                    profile_id=profile.profile_id,
+                )
             )
 
         self._ctx.run_task(
-            f"正在另存新主题方案「{request.profile_id}」",
+            tr(
+                "正在另存新主题方案「{profile_id}」",
+                profile_id=request.profile_id,
+            ),
             _work,
             on_done=_done,
         )
@@ -872,16 +936,19 @@ def _build_extension_confirm_extra_child(
     )
     root.append(
         _make_left_aligned_label(
-            "仅从官方 HTTPS 仓库 extensions.gnome.org 下载白名单扩展，"
-            "并在安装前校验路径安全、无符号链接及 metadata.json UUID 一致性。",
+            tr(
+                "仅从官方 HTTPS 仓库 extensions.gnome.org 下载白名单扩展，"
+                "并在安装前校验路径安全、无符号链接及 metadata.json UUID "
+                "一致性。"
+            ),
             css_classes=("dim-label",),
         )
     )
     buckets = (
-        ("需下载安装：", vm.to_download),
-        ("已装将启用：", vm.to_enable),
-        ("切换将自动停用：", vm.to_disable),
-        ("待重登生效：", vm.pending_relogin),
+        (tr("需下载安装："), vm.to_download),
+        (tr("已装将启用："), vm.to_enable),
+        (tr("切换将自动停用："), vm.to_disable),
+        (tr("待重登生效："), vm.pending_relogin),
     )
     for header, items in buckets:
         if not items:
@@ -902,9 +969,11 @@ def _build_extension_confirm_extra_child(
     if vm.relogin_required:
         root.append(
             _make_left_aligned_label(
-                "Wayland 会话提示：新下载落盘的扩展在当前 Wayland 会话中"
-                "无法由 GNOME Shell 热加载，下载完成后需注销并重新登录桌面"
-                "方可生效。",
+                tr(
+                    "Wayland 会话提示：新下载落盘的扩展在当前 Wayland 会话中"
+                    "无法由 GNOME Shell 热加载，下载完成后需注销并重新登录"
+                    "桌面方可生效。"
+                ),
                 css_classes=("dim-label",),
             )
         )
@@ -940,14 +1009,16 @@ def present_extension_install_confirm_dialog(
         def _done(report: ExtensionInstallReport) -> None:
             if any(item.pending_relogin for item in report.items):
                 ctx.show_toast(
-                    "扩展已安全下载就绪，注销并重新登录后自动生效",
+                    tr("扩展已安全下载就绪，注销并重新登录后自动生效"),
                     timeout=6,
                 )
                 return
-            ctx.show_toast("托管扩展已安装就绪")
+            ctx.show_toast(tr("托管扩展已安装就绪"))
 
         ctx.run_task(
-            "正在从 extensions.gnome.org 下载校验扩展", _work, on_done=_done
+            tr("正在从 extensions.gnome.org 下载校验扩展"),
+            _work,
+            on_done=_done,
         )
 
     present_confirm_dialog(

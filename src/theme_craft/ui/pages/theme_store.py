@@ -26,6 +26,7 @@ from theme_craft.ui.dialogs import (  # noqa: E402
     present_import_preflight_dialog,
     prompt_missing_profile_extensions,
 )
+from theme_craft.ui.i18n import tr  # noqa: E402
 from theme_craft.ui.presenters import (  # noqa: E402
     StoreCardViewModel,
     StoreDownloadProgressViewModel,
@@ -63,12 +64,12 @@ class _ThemeStorePageController:
         self._status_label.add_css_class("dim-label")
 
         self._search_entry = Gtk.SearchEntry(
-            placeholder_text="搜索主题名称、简介、作者或风格标签…",
+            placeholder_text=tr("搜索主题名称、简介、作者或风格标签…"),
             hexpand=True,
         )
-        self._tag_model = Gtk.StringList.new(["全部风格"])
+        self._tag_model = Gtk.StringList.new([tr("全部风格")])
         self._tag_dropdown = Gtk.DropDown(model=self._tag_model)
-        self._refresh_btn = Gtk.Button(label="刷新")
+        self._refresh_btn = Gtk.Button(label=tr("刷新"))
 
         self._progress_box = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -87,7 +88,7 @@ class _ThemeStorePageController:
         self._build_layout()
         if self._ctx is not None:
             self._ctx.register_refresh(self.refresh)
-            self._ctx.runner.subscribe_busy(self._on_busy_changed)
+            self._ctx.register_page_busy(self._on_busy_changed)
         self.refresh()
 
     def _build_layout(self) -> None:
@@ -162,7 +163,9 @@ class _ThemeStorePageController:
         self._updating_tags = True
         try:
             self._tags = available_tags
-            self._tag_model = Gtk.StringList.new(["全部风格", *available_tags])
+            self._tag_model = Gtk.StringList.new(
+                [tr("全部风格"), *available_tags]
+            )
             self._tag_dropdown.set_model(self._tag_model)
             if previous and previous in available_tags:
                 self._tag_dropdown.set_selected(
@@ -197,7 +200,7 @@ class _ThemeStorePageController:
             self._refresh_remote_async()
             return
         self._ctx.refresh_all()
-        self._ctx.show_toast("已刷新主题商店目录")
+        self._ctx.show_toast(tr("已刷新主题商店目录"))
 
     def _refresh_remote_async(self) -> None:
         """Fetch remote HTTPS catalog on the worker thread without UI stall."""
@@ -212,9 +215,9 @@ class _ThemeStorePageController:
 
         def _done(view: StorePageViewModel) -> None:
             self._render_view(view)
-            ctx.show_toast("已从远程 HTTPS 仓库刷新主题目录")
+            ctx.show_toast(tr("已从远程 HTTPS 仓库刷新主题目录"))
 
-        ctx.run_task("正在拉取远程主题商店目录", _work, on_done=_done)
+        ctx.run_task(tr("正在拉取远程主题商店目录"), _work, on_done=_done)
 
     def refresh(self) -> None:
         """Query the active store view model and rebuild card widgets."""
@@ -299,13 +302,16 @@ class _ThemeStorePageController:
 
         if card.is_installed and card.missing_extensions:
             repair_btn = Gtk.Button(
-                label="补齐扩展",
+                label=tr("补齐扩展"),
                 valign=Gtk.Align.CENTER,
             )
             repair_btn.add_css_class("suggested-action")
             repair_btn.set_tooltip_text(
-                f"缺少 {len(card.missing_extensions)} 项配套扩展，"
-                "点击一键下载安装（无需覆盖重导方案）"
+                tr(
+                    "缺少 {count} 项配套扩展，"
+                    "点击一键下载安装（无需覆盖重导方案）",
+                    count=len(card.missing_extensions),
+                )
             )
             repair_btn.connect(
                 "clicked",
@@ -414,7 +420,7 @@ class _ThemeStorePageController:
             )
 
         started = ctx.run_task(
-            f"正在下载并校验「{card.title}」",
+            tr("正在下载并校验「{title}」", title=card.title),
             _work,
             on_done=_done,
         )

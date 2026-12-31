@@ -539,8 +539,9 @@ class ThemeCraftService:
         proxy_url: str | None = None,
         clear_proxy: bool = False,
         crash_logging_enabled: bool | None = None,
+        ui_language: str | None = None,
     ) -> AppSettings:
-        """Validate and persist store, proxy and crash-log settings.
+        """Validate and persist store, proxy, crash-log and UI language.
 
         Args:
             store_source: ``builtin`` or ``remote`` catalog mode.
@@ -549,6 +550,8 @@ class ThemeCraftService:
             clear_proxy: Clear the configured proxy URL when ``True``.
             crash_logging_enabled: Enable or disable local sanitized crash
                 log persistence when not ``None``.
+            ui_language: GUI language preference (``auto``, ``zh_CN``,
+                ``en_US``) when not ``None``.
 
         Returns:
             Persisted :class:`AppSettings`.
@@ -560,7 +563,23 @@ class ThemeCraftService:
                 proxy_url=proxy_url,
                 clear_proxy=clear_proxy,
                 crash_logging_enabled=crash_logging_enabled,
+                ui_language=ui_language,
             )
+
+    def get_ui_language(self) -> str:
+        """Return the persisted GUI language setting."""
+        return self._settings.load().ui_language
+
+    def set_ui_language(self, ui_language: str) -> AppSettings:
+        """Persist the GUI language setting (``auto``, ``zh_CN``, ``en_US``).
+
+        Args:
+            ui_language: Desired GUI language setting.
+
+        Returns:
+            Persisted :class:`AppSettings`.
+        """
+        return self.update_settings(ui_language=ui_language)
 
     def list_store_themes(
         self,

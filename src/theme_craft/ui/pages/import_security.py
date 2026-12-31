@@ -27,6 +27,12 @@ from theme_craft.ui.dialogs import (  # noqa: E402
     present_confirm_dialog,
     present_import_preflight_dialog,
 )
+from theme_craft.ui.i18n import (  # noqa: E402
+    SUPPORTED_UI_LANGUAGES,
+    normalize_ui_language,
+    set_ui_language,
+    tr,
+)
 from theme_craft.ui.presenters import (  # noqa: E402
     build_desktop_integration_view,
     build_diagnostics_view,
@@ -51,88 +57,104 @@ class _ImportSecurityPageController:
         self.page = Adw.PreferencesPage()
 
         initial_guard = ctx.auto_rollback_enabled if ctx is not None else True
+        self._language_row = Adw.ComboRow(
+            title=tr("界面语言 / Interface Language"),
+            subtitle=tr("即时切换图形界面显示语言，重启后自动记住选择"),
+            model=Gtk.StringList.new(
+                ["跟随系统 (Auto)", "简体中文", "English"]
+            ),
+        )
         self._rollback_switch = Adw.SwitchRow(
-            title="15 秒自动回滚保护",
-            subtitle="切换到非原生主题后弹出 15 秒确认框，超时未确认自动回滚",
+            title=tr("15 秒自动回滚保护"),
+            subtitle=tr(
+                "切换到非原生主题后弹出 15 秒确认框，超时未确认自动回滚"
+            ),
             active=initial_guard,
         )
-        self._baseline_row = Adw.ActionRow(title="Ubuntu 原生桌面基线")
+        self._baseline_row = Adw.ActionRow(title=tr("Ubuntu 原生桌面基线"))
         self._baseline_row.set_use_markup(False)
         self._baseline_btn = Gtk.Button(
-            label="备份原生基线",
+            label=tr("备份原生基线"),
             valign=Gtk.Align.CENTER,
         )
         self._emergency_btn = Gtk.Button(
-            label="紧急恢复 Ubuntu 原生",
+            label=tr("紧急恢复 Ubuntu 原生"),
             valign=Gtk.Align.CENTER,
         )
         self._emergency_btn.add_css_class("destructive-action")
         self._import_btn = Gtk.Button(
-            label="选择归档包…",
+            label=tr("选择归档包…"),
             valign=Gtk.Align.CENTER,
         )
 
         self._source_row = Adw.ComboRow(
-            title="主题商店目录来源",
-            subtitle="内置精选目录支持离线浏览安装；远程目录仅允许 https://",
+            title=tr("主题商店目录来源"),
+            subtitle=tr(
+                "内置精选目录支持离线浏览安装；远程目录仅允许 https://"
+            ),
             model=Gtk.StringList.new(
-                ["内置精选目录（离线可用）", "远程自定义 HTTPS 仓库"]
+                [
+                    tr("内置精选目录（离线可用）"),
+                    tr("远程自定义 HTTPS 仓库"),
+                ]
             ),
         )
         self._catalog_url_row = Adw.EntryRow(
-            title="远程目录 URL（仅限 https://，如 https://.../index.json）"
+            title=tr(
+                "远程目录 URL（仅限 https://，如 https://.../index.json）"
+            )
         )
         self._proxy_url_row = Adw.EntryRow(
-            title="HTTP 代理地址（可选，如 http://127.0.0.1:7890）"
+            title=tr("HTTP 代理地址（可选，如 http://127.0.0.1:7890）")
         )
         self._proxy_url_row.set_tooltip_text(
-            "示例：http://127.0.0.1:7890；留空则使用系统默认网络环境"
+            tr("示例：http://127.0.0.1:7890；留空则使用系统默认网络环境")
         )
         self._store_status_row = Adw.ActionRow(
-            title="商店与代理当前状态",
+            title=tr("商店与代理当前状态"),
         )
         self._store_status_row.set_use_markup(False)
         self._clear_proxy_btn = Gtk.Button(
-            label="清除代理",
+            label=tr("清除代理"),
             valign=Gtk.Align.CENTER,
         )
         self._save_settings_btn = Gtk.Button(
-            label="保存设置",
+            label=tr("保存设置"),
             valign=Gtk.Align.CENTER,
         )
         self._save_settings_btn.add_css_class("suggested-action")
 
         self._desktop_row = Adw.ActionRow(
-            title="用户态桌面快捷方式与 .utheme.zip 双击关联",
+            title=tr("用户态桌面快捷方式与 .utheme.zip 双击关联"),
         )
         self._desktop_row.set_use_markup(False)
         self._desktop_install_btn = Gtk.Button(
-            label="一键注册",
+            label=tr("一键注册"),
             valign=Gtk.Align.CENTER,
         )
         self._desktop_uninstall_btn = Gtk.Button(
-            label="卸载关联",
+            label=tr("卸载关联"),
             valign=Gtk.Align.CENTER,
         )
 
         self._crash_switch = Adw.SwitchRow(
-            title="记录本地脱敏崩溃日志（默认关闭）",
-            subtitle=(
+            title=tr("记录本地脱敏崩溃日志（默认关闭）"),
+            subtitle=tr(
                 "开启后最多保留最近 5 份异常堆栈，"
                 "自动脱敏代理密码与用户主目录路径"
             ),
         )
-        self._crash_logs_row = Adw.ActionRow(title="本地崩溃日志文件")
+        self._crash_logs_row = Adw.ActionRow(title=tr("本地崩溃日志文件"))
         self._crash_logs_row.set_use_markup(False)
         self._clear_logs_btn = Gtk.Button(
-            label="清空崩溃日志",
+            label=tr("清空崩溃日志"),
             valign=Gtk.Align.CENTER,
         )
 
         self._assemble()
         if self._ctx is not None:
             self._ctx.register_refresh(self.refresh)
-            self._ctx.runner.subscribe_busy(self._on_busy_changed)
+            self._ctx.register_page_busy(self._on_busy_changed)
         self._load_settings_into_form()
         self.refresh()
 
@@ -140,9 +162,13 @@ class _ImportSecurityPageController:
         """Construct protection, import, store/proxy and red-line groups."""
         view = build_import_security_view(self._service)
 
+        self.page.add(self._build_language_group())
+
         guard_group = Adw.PreferencesGroup(
-            title="安全保护与紧急恢复",
-            description="保护当前桌面会话，随时可无损退回 Ubuntu 原生状态。",
+            title=tr("安全保护与紧急恢复"),
+            description=tr(
+                "保护当前桌面会话，随时可无损退回 Ubuntu 原生状态。"
+            ),
         )
         self._rollback_switch.connect(
             "notify::active", self._on_guard_switch_toggled
@@ -154,8 +180,10 @@ class _ImportSecurityPageController:
         guard_group.add(self._baseline_row)
 
         emergency_row = Adw.ActionRow(
-            title="紧急恢复 Ubuntu 原生",
-            subtitle="一键将外观、布局、受管 GTK4 与托管扩展还原至原生基线",
+            title=tr("紧急恢复 Ubuntu 原生"),
+            subtitle=tr(
+                "一键将外观、布局、受管 GTK4 与托管扩展还原至原生基线"
+            ),
         )
         emergency_row.set_use_markup(False)
         self._emergency_btn.connect("clicked", self._on_emergency_clicked)
@@ -169,15 +197,31 @@ class _ImportSecurityPageController:
         self.page.add(self._build_red_lines_group(view.red_lines))
         self.page.add(self._build_extensions_group(view.managed_extensions))
 
+    def _build_language_group(self) -> Adw.PreferencesGroup:
+        """Build the prominent interface language preference group."""
+        group = Adw.PreferencesGroup(
+            title=tr("外观与语言"),
+            description=tr(
+                "自定义图形界面显示语言，切换后立即生效且无需重启。"
+            ),
+        )
+        self._language_row.connect(
+            "notify::selected", self._on_language_combo_changed
+        )
+        group.add(self._language_row)
+        return group
+
     def _build_import_group(self) -> Adw.PreferencesGroup:
         """Build the local ``.utheme.zip`` archive preflight & import group."""
         group = Adw.PreferencesGroup(
-            title="本地主题包导入",
-            description="先执行只读安全扫描与扩展兼容性预检，通过后再原子导入。",
+            title=tr("本地主题包导入"),
+            description=tr(
+                "先执行只读安全扫描与扩展兼容性预检，通过后再原子导入。"
+            ),
         )
         import_row = Adw.ActionRow(
-            title="导入本地主题包（.utheme.zip）",
-            subtitle="支持防路径穿越、防压缩炸弹、禁脚本扫描与重命名导入",
+            title=tr("导入本地主题包（.utheme.zip）"),
+            subtitle=tr("支持防路径穿越、防压缩炸弹、禁脚本扫描与重命名导入"),
         )
         import_row.set_use_markup(False)
         self._import_btn.connect("clicked", self._on_import_clicked)
@@ -188,10 +232,11 @@ class _ImportSecurityPageController:
     def _build_store_network_group(self) -> Adw.PreferencesGroup:
         """Build the store source and HTTP proxy configuration group."""
         group = Adw.PreferencesGroup(
-            title="商店来源与网络代理",
-            description=(
+            title=tr("商店来源与网络代理"),
+            description=tr(
                 "仅作用于 Theme Craft 主题商店 HTTPS 请求，"
-                "绝不修改 Ubuntu 系统全局网络代理（如 http://127.0.0.1:7890）。"
+                "绝不修改 Ubuntu 系统全局网络代理"
+                "（如 http://127.0.0.1:7890）。"
             ),
         )
         self._source_row.connect(
@@ -214,8 +259,8 @@ class _ImportSecurityPageController:
     def _build_diagnostics_group(self) -> Adw.PreferencesGroup:
         """Build the desktop integration and opt-in crash log group."""
         group = Adw.PreferencesGroup(
-            title="诊断与崩溃日志",
-            description=(
+            title=tr("诊断与崩溃日志"),
+            description=tr(
                 "纯用户态桌面快捷方式关联与本地脱敏异常日志开关"
                 "（默认关闭零写入，全程无需管理员权限）。"
             ),
@@ -247,8 +292,8 @@ class _ImportSecurityPageController:
     ) -> Adw.PreferencesGroup:
         """Build the read-only safety commitments group."""
         group = Adw.PreferencesGroup(
-            title="核心安全红线",
-            description="以下边界由核心层与系统适配器双重强制执行：",
+            title=tr("核心安全红线"),
+            description=tr("以下边界由核心层与系统适配器双重强制执行："),
         )
         for line in red_lines:
             row = Adw.ActionRow(title=line)
@@ -261,10 +306,12 @@ class _ImportSecurityPageController:
         extensions: tuple[str, ...],
     ) -> Adw.PreferencesGroup:
         """Build a collapsible list of the 12 whitelisted extensions."""
-        group = Adw.PreferencesGroup(title="托管扩展边界")
+        group = Adw.PreferencesGroup(title=tr("托管扩展边界"))
         expander = Adw.ExpanderRow(
-            title="查看托管扩展白名单池（共 12 项）",
-            subtitle="池外日常扩展（桌面图标、系统托盘、输入增强等）永不触碰",
+            title=tr("查看托管扩展白名单池（共 12 项）"),
+            subtitle=tr(
+                "池外日常扩展（桌面图标、系统托盘、输入增强等）永不触碰"
+            ),
         )
         for label in extensions:
             row = Adw.ActionRow(title=label)
@@ -274,10 +321,17 @@ class _ImportSecurityPageController:
         return group
 
     def _load_settings_into_form(self) -> None:
-        """Populate store source, catalog URL and proxy entries from disk."""
+        """Populate language, store source, catalog URL and proxy entries."""
         settings_vm = build_store_settings_view(self._service)
+        saved_lang = (
+            normalize_ui_language(self._service.get_settings().ui_language)
+            if self._service is not None
+            else "auto"
+        )
+        lang_index = SUPPORTED_UI_LANGUAGES.index(saved_lang)
         self._syncing_settings = True
         try:
+            self._language_row.set_selected(lang_index)
             self._source_row.set_selected(settings_vm.source_index)
             self._catalog_url_row.set_text(settings_vm.catalog_url)
             self._proxy_url_row.set_text(settings_vm.proxy_url)
@@ -290,14 +344,17 @@ class _ImportSecurityPageController:
         view = build_import_security_view(self._service)
         if view.has_baseline:
             self._baseline_row.set_subtitle(
-                "已锁定原生基线（ubuntu-native）；重新捕获会自动轮换备份旧基线"
+                tr(
+                    "已锁定原生基线（ubuntu-native）；"
+                    "重新捕获会自动轮换备份旧基线"
+                )
             )
-            self._baseline_btn.set_label("重新捕获基线")
+            self._baseline_btn.set_label(tr("重新捕获基线"))
         else:
             self._baseline_row.set_subtitle(
-                "尚未备份原生基线，建议首次切换主题前立即备份锁定"
+                tr("尚未备份原生基线，建议首次切换主题前立即备份锁定")
             )
-            self._baseline_btn.set_label("备份原生基线")
+            self._baseline_btn.set_label(tr("备份原生基线"))
 
         settings_vm = build_store_settings_view(self._service)
         self._store_status_row.set_subtitle(settings_vm.status_summary)
@@ -324,6 +381,27 @@ class _ImportSecurityPageController:
         if int(self._source_row.get_selected()) == 1:
             return StoreSource.REMOTE
         return StoreSource.BUILTIN
+
+    def _on_language_combo_changed(
+        self, combo: Adw.ComboRow, _pspec: object
+    ) -> None:
+        """Persist new UI language and defer window rebuild to next idle."""
+        if self._syncing_settings or self._ctx is None:
+            return
+        idx = int(combo.get_selected())
+        selected = (
+            SUPPORTED_UI_LANGUAGES[idx]
+            if 0 <= idx < len(SUPPORTED_UI_LANGUAGES)
+            else "auto"
+        )
+        try:
+            self._ctx.service.update_settings(ui_language=selected)
+        except ThemeCraftError as error:
+            self._ctx.show_error(error)
+            self._load_settings_into_form()
+            return
+        set_ui_language(selected)
+        self._ctx.request_language_reload(selected)
 
     def _on_source_combo_changed(
         self, _row: Adw.ComboRow, _pspec: object
@@ -355,7 +433,7 @@ class _ImportSecurityPageController:
 
         self._load_settings_into_form()
         self._ctx.refresh_all()
-        self._ctx.show_toast("已保存商店来源与网络代理设置")
+        self._ctx.show_toast(tr("已保存商店来源与网络代理设置"))
 
     def _on_clear_proxy_clicked(self, _button: Gtk.Button) -> None:
         """Clear persisted HTTP proxy URL and refresh Theme Store."""
@@ -369,7 +447,7 @@ class _ImportSecurityPageController:
 
         self._proxy_url_row.set_text("")
         self._ctx.refresh_all()
-        self._ctx.show_toast("已清除 HTTP 代理配置，恢复使用系统默认网络")
+        self._ctx.show_toast(tr("已清除 HTTP 代理配置，恢复使用系统默认网络"))
 
     def _on_guard_switch_toggled(
         self, switch_row: Adw.SwitchRow, _pspec: object
@@ -379,8 +457,12 @@ class _ImportSecurityPageController:
             return
         enabled = switch_row.get_active()
         self._ctx.auto_rollback_enabled = enabled
-        state_text = "已开启" if enabled else "已关闭"
-        self._ctx.show_toast(f"{state_text} 15 秒自动回滚保护")
+        msg = (
+            tr("已开启 15 秒自动回滚保护")
+            if enabled
+            else tr("已关闭 15 秒自动回滚保护")
+        )
+        self._ctx.show_toast(msg)
 
     def _on_backup_clicked(self, _button: Gtk.Button) -> None:
         """Capture native baseline, prompting first if one already exists."""
@@ -389,12 +471,12 @@ class _ImportSecurityPageController:
         if self._ctx.service.has_native_baseline():
             present_confirm_dialog(
                 self._ctx.parent_widget,
-                heading="确认覆盖并重新捕获原生基线？",
-                body=(
+                heading=tr("确认覆盖并重新捕获原生基线？"),
+                body=tr(
                     "当前已存在锁定的 Ubuntu 原生基线。继续操作将以当前桌面"
                     "外观覆盖基线（旧基线会自动轮换备份为 baseline.bak）。"
                 ),
-                confirm_label="覆盖重新捕获",
+                confirm_label=tr("覆盖重新捕获"),
                 destructive=True,
                 on_confirm=lambda: self._dispatch_backup(force=True),
             )
@@ -410,13 +492,21 @@ class _ImportSecurityPageController:
             return self._ctx.service.backup_native(force=force)
 
         def _done(baseline: NativeBaseline) -> None:
-            verb = "已重新捕获" if force else "已备份锁定"
-            self._ctx.show_toast(
-                f"{verb} Ubuntu 原生桌面基线（{baseline.captured_at}）"
+            msg = (
+                tr(
+                    "已重新捕获 Ubuntu 原生桌面基线（{captured_at}）",
+                    captured_at=baseline.captured_at,
+                )
+                if force
+                else tr(
+                    "已备份锁定 Ubuntu 原生桌面基线（{captured_at}）",
+                    captured_at=baseline.captured_at,
+                )
             )
+            self._ctx.show_toast(msg)
 
         self._ctx.run_task(
-            "正在捕获并锁定 Ubuntu 原生基线",
+            tr("正在捕获并锁定 Ubuntu 原生基线"),
             _work,
             on_done=_done,
         )
@@ -427,12 +517,12 @@ class _ImportSecurityPageController:
             return
         present_confirm_dialog(
             self._ctx.parent_widget,
-            heading="确认紧急恢复至 Ubuntu 原生？",
-            body=(
+            heading=tr("确认紧急恢复至 Ubuntu 原生？"),
+            body=tr(
                 "将立即事务式切回锁定的 ubuntu-native 原生方案，"
                 "还原全部受管外观键、托管扩展与 GTK4 配置。"
             ),
-            confirm_label="立即恢复原生",
+            confirm_label=tr("立即恢复原生"),
             destructive=True,
             on_confirm=self._dispatch_emergency_restore,
         )
@@ -450,11 +540,14 @@ class _ImportSecurityPageController:
         def _done(report: SwitchReport) -> None:
             steps = report.executed_actions
             self._ctx.show_toast(
-                f"已紧急恢复至 Ubuntu 原生桌面（共执行 {steps} 步）"
+                tr(
+                    "已紧急恢复至 Ubuntu 原生桌面（共执行 {steps} 步）",
+                    steps=steps,
+                )
             )
 
         self._ctx.run_task(
-            "正在紧急恢复至 Ubuntu 原生外观",
+            tr("正在紧急恢复至 Ubuntu 原生外观"),
             _work,
             on_done=_done,
         )
@@ -478,7 +571,7 @@ class _ImportSecurityPageController:
             present_import_preflight_dialog(ctx, report)
 
         ctx.run_task(
-            f"正在安全预检「{archive_path.name}」",
+            tr("正在安全预检「{name}」", name=archive_path.name),
             _work,
             on_done=_done,
         )
@@ -501,8 +594,12 @@ class _ImportSecurityPageController:
             self.refresh()
             return
         self._ctx.refresh_all()
-        verb = "已开启" if enabled else "已关闭"
-        self._ctx.show_toast(f"{verb}本地脱敏崩溃日志记录")
+        msg = (
+            tr("已开启本地脱敏崩溃日志记录")
+            if enabled
+            else tr("已关闭本地脱敏崩溃日志记录")
+        )
+        self._ctx.show_toast(msg)
 
     def _on_clear_crash_logs_clicked(self, _button: Gtk.Button) -> None:
         """Delete all retained local crash log files."""
@@ -510,7 +607,12 @@ class _ImportSecurityPageController:
             return
         removed = self._ctx.service.clear_crash_logs()
         self._ctx.refresh_all()
-        self._ctx.show_toast(f"已清空本地脱敏崩溃日志（共清理 {removed} 份）")
+        self._ctx.show_toast(
+            tr(
+                "已清空本地脱敏崩溃日志（共清理 {count} 份）",
+                count=removed,
+            )
+        )
 
     def _on_desktop_install_clicked(self, _button: Gtk.Button) -> None:
         """Register user-level shortcut, SVG icon and MIME association."""
@@ -522,9 +624,11 @@ class _ImportSecurityPageController:
             return ctx.service.install_desktop_integration()
 
         def _done(_report: DesktopIntegrationReport) -> None:
-            ctx.show_toast("已注册用户态桌面快捷方式与 .utheme.zip 双击关联")
+            ctx.show_toast(
+                tr("已注册用户态桌面快捷方式与 .utheme.zip 双击关联")
+            )
 
-        ctx.run_task("正在注册用户态桌面集成", _work, on_done=_done)
+        ctx.run_task(tr("正在注册用户态桌面集成"), _work, on_done=_done)
 
     def _on_desktop_uninstall_clicked(self, _button: Gtk.Button) -> None:
         """Remove user-level shortcut, SVG icon and MIME association."""
@@ -536,9 +640,11 @@ class _ImportSecurityPageController:
             return ctx.service.uninstall_desktop_integration()
 
         def _done(_report: DesktopIntegrationReport) -> None:
-            ctx.show_toast("已卸载用户态桌面快捷方式与 .utheme.zip 文件关联")
+            ctx.show_toast(
+                tr("已卸载用户态桌面快捷方式与 .utheme.zip 文件关联")
+            )
 
-        ctx.run_task("正在卸载用户态桌面集成", _work, on_done=_done)
+        ctx.run_task(tr("正在卸载用户态桌面集成"), _work, on_done=_done)
 
     def _sync_sensitivity(self, is_busy: bool) -> None:
         """Update sensitivity of buttons according to service availability."""
@@ -546,6 +652,7 @@ class _ImportSecurityPageController:
         allowed = has_service and not is_busy
         desktop_vm = build_desktop_integration_view(self._service)
         diag_vm = build_diagnostics_view(self._service)
+        self._language_row.set_sensitive(allowed)
         self._rollback_switch.set_sensitive(allowed)
         self._baseline_btn.set_sensitive(allowed)
         self._emergency_btn.set_sensitive(allowed)

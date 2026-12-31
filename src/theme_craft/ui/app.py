@@ -15,7 +15,12 @@ from gi.repository import Adw, Gio  # noqa: E402
 from theme_craft import APP_ID  # noqa: E402
 from theme_craft.core.service import ThemeCraftService  # noqa: E402
 from theme_craft.core.store_api import ThemeStoreProvider  # noqa: E402
-from theme_craft.errors import ValidationError  # noqa: E402
+from theme_craft.errors import ThemeCraftError, ValidationError  # noqa: E402
+from theme_craft.ui.i18n import (  # noqa: E402
+    DEFAULT_UI_LANGUAGE,
+    set_ui_language,
+    tr,
+)
 from theme_craft.ui.presenters import resolve_gui_launch_options  # noqa: E402
 from theme_craft.ui.safe_window import SafeModeWindow  # noqa: E402
 from theme_craft.ui.window import MainWindow  # noqa: E402
@@ -62,6 +67,11 @@ class ThemeCraftApplication(Adw.Application):
         if self._service is None:
             self._service = self._service_factory()
             self._service.install_crash_hooks()
+            try:
+                lang = self._service.get_settings().ui_language
+            except ThemeCraftError:
+                lang = DEFAULT_UI_LANGUAGE
+            set_ui_language(lang)
         return self._service
 
     def _ensure_main_window(self) -> MainWindow:
@@ -119,7 +129,7 @@ class ThemeCraftApplication(Adw.Application):
         local_path = files[0].get_path()
         if not local_path:
             err = ValidationError(
-                "仅支持打开本地文件系统上的 .utheme.zip 归档包。"
+                tr("仅支持打开本地文件系统上的 .utheme.zip 归档包。")
             )
             main_win.ui_context.show_error(err)
             return

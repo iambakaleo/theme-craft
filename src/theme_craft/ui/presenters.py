@@ -78,6 +78,7 @@ from theme_craft.models import (
     TweakPreset,
     TweakStateReport,
 )
+from theme_craft.ui.i18n import tr
 
 _MAX_FORM_TEXT_LENGTH = 1024
 _MIN_PRINTABLE_CODEPOINT = 32
@@ -555,7 +556,43 @@ def list_component_choices() -> tuple[ComponentChoiceViewModel, ...]:
     Returns:
         Tuple of all seven :class:`ComponentChoiceViewModel` definitions.
     """
-    return COMPONENT_CHOICES
+    return (
+        ComponentChoiceViewModel(
+            ThemeComponent.THEME,
+            tr("主题与配色"),
+            tr("GTK / Shell 主题、GTK4 资产、深浅色模式与强调色"),
+        ),
+        ComponentChoiceViewModel(
+            ThemeComponent.ICONS,
+            tr("图标主题"),
+            tr("系统应用与文件夹图标集"),
+        ),
+        ComponentChoiceViewModel(
+            ThemeComponent.CURSOR,
+            tr("光标主题"),
+            tr("鼠标指针外观样式（不修改指针大小）"),
+        ),
+        ComponentChoiceViewModel(
+            ThemeComponent.WALLPAPER,
+            tr("桌面壁纸"),
+            tr("浅色与深色模式桌面背景图片及缩放方式"),
+        ),
+        ComponentChoiceViewModel(
+            ThemeComponent.FONTS,
+            tr("字体设置"),
+            tr("界面字体、文档字体、等宽字体与窗口标题栏字体"),
+        ),
+        ComponentChoiceViewModel(
+            ThemeComponent.LAYOUT,
+            tr("面板与窗口布局"),
+            tr("窗口标题栏按钮位置与 Dock 面板停靠布局"),
+        ),
+        ComponentChoiceViewModel(
+            ThemeComponent.EXTENSIONS,
+            tr("托管扩展启停"),
+            tr("12 项视觉与面板托管扩展开关（不触碰日常工具扩展）"),
+        ),
+    )
 
 
 def build_switch_options(
@@ -577,7 +614,7 @@ def build_switch_options(
     """
     components = frozenset(selected)
     if not components:
-        raise ValidationError("请至少勾选一项要应用的主题组件。")
+        raise ValidationError(tr("请至少勾选一项要应用的主题组件。"))
     return SwitchOptions(components=components, dry_run=dry_run)
 
 
@@ -593,18 +630,20 @@ def summarize_selected_components(
         Human-readable summary line for UI subtitles.
     """
     components = frozenset(selected)
-    total = len(COMPONENT_CHOICES)
+    choices = list_component_choices()
+    total = len(choices)
     if not components:
-        return "当前范围：未勾选任何组件（请至少选择 1 项）"
+        return tr("当前范围：未勾选任何组件（请至少选择 1 项）")
     if components == ALL_COMPONENTS:
-        return f"当前范围：全部组件（共 {total} 项）"
-    labels = [
-        item.label
-        for item in COMPONENT_CHOICES
-        if item.component in components
-    ]
-    joined = "、".join(labels)
-    return f"当前范围：{joined}（{len(labels)}/{total} 项）"
+        return tr("当前范围：全部组件（共 {total} 项）", total=total)
+    labels = [item.label for item in choices if item.component in components]
+    joined = tr("、").join(labels)
+    return tr(
+        "当前范围：{labels}（{count}/{total} 项）",
+        labels=joined,
+        count=len(labels),
+        total=total,
+    )
 
 
 def _validate_clean_form_text(
@@ -613,13 +652,19 @@ def _validate_clean_form_text(
     """Trim and validate a single-line form field against schema bounds."""
     cleaned = value.strip()
     if not cleaned and not allow_empty:
-        raise ValidationError(f"{field_label}不能为空。")
+        raise ValidationError(tr("{field}不能为空。", field=field_label))
     if len(cleaned) > _MAX_FORM_TEXT_LENGTH:
         raise ValidationError(
-            f"{field_label}长度不能超过 {_MAX_FORM_TEXT_LENGTH} 个字符。"
+            tr(
+                "{field}长度不能超过 {max_len} 个字符。",
+                field=field_label,
+                max_len=_MAX_FORM_TEXT_LENGTH,
+            )
         )
     if any(ord(ch) < _MIN_PRINTABLE_CODEPOINT for ch in cleaned):
-        raise ValidationError(f"{field_label}不能包含换行或控制字符。")
+        raise ValidationError(
+            tr("{field}不能包含换行或控制字符。", field=field_label)
+        )
     return cleaned
 
 
@@ -641,22 +686,36 @@ def _check_existing_for_save(
     """Enforce lock, duplicate and update constraints against known rows."""
     if profile_id in LOCKED_PROFILE_IDS:
         raise ProfileLockedError(
-            f"方案「{profile_id}」为受保护的锁定方案，禁止创建或覆盖。"
+            tr(
+                "方案「{profile_id}」为受保护的锁定方案，禁止创建或覆盖。",
+                profile_id=profile_id,
+            )
         )
     if existing_profiles is None:
         return
     by_id = {item.profile_id: item for item in existing_profiles}
     target = by_id.get(profile_id)
     if target is not None and _is_row_locked(target):
-        raise ProfileLockedError(f"方案「{profile_id}」已锁定，禁止覆盖更新。")
+        raise ProfileLockedError(
+            tr(
+                "方案「{profile_id}」已锁定，禁止覆盖更新。",
+                profile_id=profile_id,
+            )
+        )
     if not update and target is not None:
         raise ProfileExistsError(
-            f"方案「{profile_id}」已存在；"
-            "如需替换请勾选「覆盖更新已有自定义方案」。"
+            tr(
+                "方案「{profile_id}」已存在；"
+                "如需替换请勾选「覆盖更新已有自定义方案」。",
+                profile_id=profile_id,
+            )
         )
     if update and target is None:
         raise ProfileNotFoundError(
-            f"未找到已有自定义方案「{profile_id}」，无法执行覆盖更新。"
+            tr(
+                "未找到已有自定义方案「{profile_id}」，无法执行覆盖更新。",
+                profile_id=profile_id,
+            )
         )
 
 
@@ -693,17 +752,20 @@ def validate_save_profile_form(
     profile_id = raw_profile_id.strip()
     if not profile_id or not PROFILE_ID_PATTERN.fullmatch(profile_id):
         raise InvalidProfileIdError(
-            f"非法方案 ID {profile_id!r}：仅允许小写字母、数字和连字符"
-            "（1-64 位，且首尾不能为连字符）。"
+            tr(
+                "非法方案 ID {profile_id}：仅允许小写字母、数字和连字符"
+                "（1-64 位，且首尾不能为连字符）。",
+                profile_id=repr(profile_id),
+            )
         )
     _check_existing_for_save(
         profile_id, update=update, existing_profiles=existing_profiles
     )
     name = _validate_clean_form_text(
-        raw_name, field_label="方案名称", allow_empty=False
+        raw_name, field_label=tr("方案名称"), allow_empty=False
     )
     description = _validate_clean_form_text(
-        raw_description, field_label="方案描述", allow_empty=True
+        raw_description, field_label=tr("方案描述"), allow_empty=True
     )
     return SaveProfileRequest(
         profile_id=profile_id,
@@ -727,7 +789,10 @@ def ensure_profile_deletable(
     """
     if is_locked or profile_id in LOCKED_PROFILE_IDS:
         raise ProfileLockedError(
-            f"方案「{profile_id}」为锁定保护方案，禁止删除。"
+            tr(
+                "方案「{profile_id}」为锁定保护方案，禁止删除。",
+                profile_id=profile_id,
+            )
         )
 
 
@@ -756,181 +821,223 @@ def prepare_delete_profile(
     if target.is_active:
         return DeleteConfirmationViewModel(
             profile_id=target.profile_id,
-            heading=f"确认删除当前激活方案「{title}」？",
-            body=(
-                f"方案「{title}」（ID: {target.profile_id}）当前正在使用中。\n"
+            heading=tr("确认删除当前激活方案「{title}」？", title=title),
+            body=tr(
+                "方案「{title}」（ID: {profile_id}）当前正在使用中。\n"
                 "确认删除后，系统将先自动切回 Ubuntu 原生方案"
-                "（ubuntu-native），再永久移除该方案。"
+                "（ubuntu-native），再永久移除该方案。",
+                title=title,
+                profile_id=target.profile_id,
             ),
             will_revert_to_native=True,
         )
     return DeleteConfirmationViewModel(
         profile_id=target.profile_id,
-        heading=f"确认删除方案「{title}」？",
-        body=(
-            f"即将永久删除方案「{title}」（ID: {target.profile_id}）"
-            "及其关联资产，此操作不可撤销。"
+        heading=tr("确认删除方案「{title}」？", title=title),
+        body=tr(
+            "即将永久删除方案「{title}」（ID: {profile_id}）"
+            "及其关联资产，此操作不可撤销。",
+            title=title,
+            profile_id=target.profile_id,
         ),
         will_revert_to_native=False,
     )
 
 
-_ERROR_TEMPLATES: tuple[tuple[type[ThemeCraftError], str, str, str], ...] = (
-    (
-        Gtk4ConflictError,
-        "检测到 GTK4 配置文件冲突",
-        "检测到用户配置目录 gtk-4.0 中存在非本工具托管的自定义文件。"
-        "为保护您的个人文件，本次切换已中止且未覆盖任何配置。",
-        "GTK4 配置冲突：已保护现有用户文件并中止切换",
-    ),
-    (
-        ProfileLockedError,
-        "锁定方案受保护",
-        "Ubuntu 原生基线或锁定方案受安全红线保护，禁止删除或覆盖修改。",
-        "操作被拦截：锁定方案不可删除或覆盖",
-    ),
-    (
-        BaselineMissingError,
-        "尚未备份 Ubuntu 原生基线",
-        "执行此操作前需先建立锁定的原生桌面基线。请前往「导入与安全」页"
-        "点击「备份原生基线」后再试。",
-        "缺少原生基线：请先在「导入与安全」页完成基线备份",
-    ),
-    (
-        BaselineExistsError,
-        "Ubuntu 原生基线已存在",
-        "当前已存在锁定的原生桌面基线；如确需更新基线，请在确认提示中"
-        "选择覆盖重新捕获。",
-        "原生基线已存在，未执行覆盖",
-    ),
-    (
-        SwitchInProgressError,
-        "正在执行其他主题任务",
-        "另一个 Theme Craft 进程或后台任务正在持有事务锁，请稍候再试。",
-        "操作繁忙：另一个切换或备份任务正在进行中",
-    ),
-    (
-        NoSnapshotError,
-        "暂无可用的回滚快照",
-        "当前没有可撤销的上一次切换快照；如需恢复初始外观，可直接应用"
-        "「Ubuntu 原生」方案。",
-        "暂无可回滚的切换快照",
-    ),
-    (
-        ProfileExistsError,
-        "同名主题方案已存在",
-        "该方案 ID 已存在；如需替换现有自定义方案，请勾选"
-        "「覆盖更新已有自定义方案」。",
-        "方案 ID 已存在，请更换 ID 或勾选覆盖更新",
-    ),
-    (
-        ProfileNotFoundError,
-        "未找到指定的主题方案",
-        "目标方案不存在或已被删除，请刷新方案列表后重试。",
-        "未找到目标主题方案",
-    ),
-    (
-        InvalidProfileIdError,
-        "方案 ID 格式无效",
-        "方案 ID 只能包含小写字母、数字和连字符（1-64 位，首尾非连字符）。",
-        "方案 ID 格式不符合要求",
-    ),
-    (
-        ManifestError,
-        "方案清单校验未通过",
-        "主题方案的 manifest.json 损坏或包含不允许的字段，已拒绝加载。",
-        "方案清单损坏或校验失败",
-    ),
-    (
-        UnsafePackageError,
-        "拦截到高风险主题归档包",
-        "该主题包触发了安全防线（如路径穿越、压缩炸弹、脚本或可执行文件），"
-        "已被安全预检拦截且未解压任何文件。",
-        "危险主题包已被安全拦截",
-    ),
-    (
-        PackageError,
-        "主题归档包无效或损坏",
-        "主题归档包无法打开、缺少必要资产或清单校验失败，已中止导入。",
-        "主题包无效或校验未通过",
-    ),
-    (
-        ChecksumMismatchError,
-        "主题包 SHA-256 校验未通过",
-        "下载的主题包哈希值与商店目录声明不一致，可能已损坏或被篡改，"
-        "临时下载文件已被立即清除。",
-        "SHA-256 校验失败：已拒绝并清理临时文件",
-    ),
-    (
-        DownloadError,
-        "主题包下载失败",
-        "无法完成主题包安全下载或文件超出体积上限，"
-        "请检查网络连接与 HTTP 代理配置。",
-        "主题包下载失败，请检查网络或代理设置",
-    ),
-    (
-        CatalogError,
-        "无法加载主题商店目录",
-        "拉取或校验商店目录 index.json 失败，请检查远程 HTTPS 目录地址"
-        "或切回内置精选目录。",
-        "加载主题商店目录失败",
-    ),
-    (
-        StoreItemNotFoundError,
-        "未找到指定的商店主题",
-        "当前商店目录中不存在该主题方案，请刷新商店列表后重试。",
-        "未在商店目录中找到该主题",
-    ),
-    (
-        StoreUnavailableError,
-        "主题商店当前不可用",
-        "当前商店服务未启用，可在「导入与安全」页切换为内置精选目录。",
-        "主题商店当前不可用",
-    ),
-    (
-        StoreError,
-        "主题商店访问异常",
-        "访问主题商店目录或校验下载文件时发生错误。",
-        "主题商店操作未成功",
-    ),
-    (
-        ValidationError,
-        "输入内容校验未通过",
-        "请根据提示检查所填写或勾选的参数后重试。",
-        "输入参数校验未通过",
-    ),
-    (
-        SafetyViolationError,
-        "触发安全红线拦截",
-        "所请求的操作触及系统安全边界，已被自动拦截。",
-        "操作触及安全红线，已被拦截",
-    ),
-    (
-        CommandTimeoutError,
-        "系统命令响应超时",
-        "调用桌面配置接口超时，请确认当前处于正常的 GNOME 桌面会话中。",
-        "桌面系统命令执行超时",
-    ),
-    (
-        CommandNotFoundError,
-        "缺少必要的系统桌面工具",
-        "未找到 gsettings、dconf 或 gnome-extensions 命令，"
-        "请确认运行在 Ubuntu GNOME 桌面环境中。",
-        "缺少 GNOME 系统命令行工具",
-    ),
-    (
-        CommandFailedError,
-        "桌面环境配置命令执行失败",
-        "调用 GNOME 配置或扩展接口返回非零状态，请查看下方详细错误信息。",
-        "桌面配置命令执行失败",
-    ),
-    (
-        AdapterError,
-        "桌面环境交互异常",
-        "读取或写入 GNOME 桌面配置时发生错误。",
-        "桌面环境交互失败",
-    ),
-)
+def _error_templates() -> tuple[
+    tuple[type[ThemeCraftError], str, str, str], ...
+]:
+    """Return localized exception-to-feedback templates in active language."""
+    return (
+        (
+            Gtk4ConflictError,
+            tr("检测到 GTK4 配置文件冲突"),
+            tr(
+                "检测到用户配置目录 gtk-4.0 中存在非本工具托管的自定义文件。"
+                "为保护您的个人文件，本次切换已中止且未覆盖任何配置。"
+            ),
+            tr("GTK4 配置冲突：已保护现有用户文件并中止切换"),
+        ),
+        (
+            ProfileLockedError,
+            tr("锁定方案受保护"),
+            tr(
+                "Ubuntu 原生基线或锁定方案受安全红线保护，禁止删除或覆盖修改。"
+            ),
+            tr("操作被拦截：锁定方案不可删除或覆盖"),
+        ),
+        (
+            BaselineMissingError,
+            tr("尚未备份 Ubuntu 原生基线"),
+            tr(
+                "执行此操作前需先建立锁定的原生桌面基线。"
+                "请前往「导入与安全」页点击「备份原生基线」后再试。"
+            ),
+            tr("缺少原生基线：请先在「导入与安全」页完成基线备份"),
+        ),
+        (
+            BaselineExistsError,
+            tr("Ubuntu 原生基线已存在"),
+            tr(
+                "当前已存在锁定的原生桌面基线；如确需更新基线，"
+                "请在确认提示中选择覆盖重新捕获。"
+            ),
+            tr("原生基线已存在，未执行覆盖"),
+        ),
+        (
+            SwitchInProgressError,
+            tr("正在执行其他主题任务"),
+            tr(
+                "另一个 Theme Craft 进程或后台任务正在持有事务锁，请稍候再试。"
+            ),
+            tr("操作繁忙：另一个切换或备份任务正在进行中"),
+        ),
+        (
+            NoSnapshotError,
+            tr("暂无可用的回滚快照"),
+            tr(
+                "当前没有可撤销的上一次切换快照；如需恢复初始外观，"
+                "可直接应用「Ubuntu 原生」方案。"
+            ),
+            tr("暂无可回滚的切换快照"),
+        ),
+        (
+            ProfileExistsError,
+            tr("同名主题方案已存在"),
+            tr(
+                "该方案 ID 已存在；如需替换现有自定义方案，"
+                "请勾选「覆盖更新已有自定义方案」。"
+            ),
+            tr("方案 ID 已存在，请更换 ID 或勾选覆盖更新"),
+        ),
+        (
+            ProfileNotFoundError,
+            tr("未找到指定的主题方案"),
+            tr("目标方案不存在或已被删除，请刷新方案列表后重试。"),
+            tr("未找到目标主题方案"),
+        ),
+        (
+            InvalidProfileIdError,
+            tr("方案 ID 格式无效"),
+            tr(
+                "方案 ID 只能包含小写字母、数字和连字符"
+                "（1-64 位，首尾非连字符）。"
+            ),
+            tr("方案 ID 格式不符合要求"),
+        ),
+        (
+            ManifestError,
+            tr("方案清单校验未通过"),
+            tr(
+                "主题方案的 manifest.json 损坏或包含不允许的字段，已拒绝加载。"
+            ),
+            tr("方案清单损坏或校验失败"),
+        ),
+        (
+            UnsafePackageError,
+            tr("拦截到高风险主题归档包"),
+            tr(
+                "该主题包触发了安全防线（如路径穿越、压缩炸弹、脚本或"
+                "可执行文件），已被安全预检拦截且未解压任何文件。"
+            ),
+            tr("危险主题包已被安全拦截"),
+        ),
+        (
+            PackageError,
+            tr("主题归档包无效或损坏"),
+            tr("主题归档包无法打开、缺少必要资产或清单校验失败，已中止导入。"),
+            tr("主题包无效或校验未通过"),
+        ),
+        (
+            ChecksumMismatchError,
+            tr("主题包 SHA-256 校验未通过"),
+            tr(
+                "下载的主题包哈希值与商店目录声明不一致，可能已损坏或被篡改，"
+                "临时下载文件已被立即清除。"
+            ),
+            tr("SHA-256 校验失败：已拒绝并清理临时文件"),
+        ),
+        (
+            DownloadError,
+            tr("主题包下载失败"),
+            tr(
+                "无法完成主题包安全下载或文件超出体积上限，"
+                "请检查网络连接与 HTTP 代理配置。"
+            ),
+            tr("主题包下载失败，请检查网络或代理设置"),
+        ),
+        (
+            CatalogError,
+            tr("无法加载主题商店目录"),
+            tr(
+                "拉取或校验商店目录 index.json 失败，请检查远程 HTTPS 目录"
+                "地址或切回内置精选目录。"
+            ),
+            tr("加载主题商店目录失败"),
+        ),
+        (
+            StoreItemNotFoundError,
+            tr("未找到指定的商店主题"),
+            tr("当前商店目录中不存在该主题方案，请刷新商店列表后重试。"),
+            tr("未在商店目录中找到该主题"),
+        ),
+        (
+            StoreUnavailableError,
+            tr("主题商店当前不可用"),
+            tr("当前商店服务未启用，可在「导入与安全」页切换为内置精选目录。"),
+            tr("主题商店当前不可用"),
+        ),
+        (
+            StoreError,
+            tr("主题商店访问异常"),
+            tr("访问主题商店目录或校验下载文件时发生错误。"),
+            tr("主题商店操作未成功"),
+        ),
+        (
+            ValidationError,
+            tr("输入内容校验未通过"),
+            tr("请根据提示检查所填写或勾选的参数后重试。"),
+            tr("输入参数校验未通过"),
+        ),
+        (
+            SafetyViolationError,
+            tr("触发安全红线拦截"),
+            tr("所请求的操作触及系统安全边界，已被自动拦截。"),
+            tr("操作触及安全红线，已被拦截"),
+        ),
+        (
+            CommandTimeoutError,
+            tr("系统命令响应超时"),
+            tr(
+                "调用桌面配置接口超时，请确认当前处于正常的 GNOME 桌面会话中。"
+            ),
+            tr("桌面系统命令执行超时"),
+        ),
+        (
+            CommandNotFoundError,
+            tr("缺少必要的系统桌面工具"),
+            tr(
+                "未找到 gsettings、dconf 或 gnome-extensions 命令，"
+                "请确认运行在 Ubuntu GNOME 桌面环境中。"
+            ),
+            tr("缺少 GNOME 系统命令行工具"),
+        ),
+        (
+            CommandFailedError,
+            tr("桌面环境配置命令执行失败"),
+            tr(
+                "调用 GNOME 配置或扩展接口返回非零状态，"
+                "请查看下方详细错误信息。"
+            ),
+            tr("桌面配置命令执行失败"),
+        ),
+        (
+            AdapterError,
+            tr("桌面环境交互异常"),
+            tr("读取或写入 GNOME 桌面配置时发生错误。"),
+            tr("桌面环境交互失败"),
+        ),
+    )
 
 
 def _format_transaction_error(
@@ -939,26 +1046,31 @@ def _format_transaction_error(
     """Format transactional switch/rollback failures carrying ``step``."""
     if isinstance(error, SwitchFailedError):
         return ErrorFeedback(
-            title="主题切换失败（已自动回滚）",
-            detail=(
-                f"在步骤「{error.step}」遇到错误，已完成逆序回滚，"
-                f"桌面保持切换前状态。\n\n详情：{error}"
+            title=tr("主题切换失败（已自动回滚）"),
+            detail=tr(
+                "在步骤「{step}」遇到错误，已完成逆序回滚，"
+                "桌面保持切换前状态。\n\n详情：{error}",
+                step=error.step,
+                error=error,
             ),
-            toast=f"切换失败，已在步骤「{error.step}」后自动回滚",
+            toast=tr(
+                "切换失败，已在步骤「{step}」后自动回滚", step=error.step
+            ),
         )
     return ErrorFeedback(
-        title="切换失败且自动回滚遇到异常",
-        detail=(
-            f"步骤「{error.step}」执行失败，且自动回滚未完全成功。"
-            "请前往「导入与安全」页执行紧急恢复。\n\n"
-            f"详情：{error}"
+        title=tr("切换失败且自动回滚遇到异常"),
+        detail=tr(
+            "步骤「{step}」执行失败，且自动回滚未完全成功。"
+            "请前往「导入与安全」页执行紧急恢复。\n\n详情：{error}",
+            step=error.step,
+            error=error,
         ),
-        toast="自动回滚异常，请前往「导入与安全」页执行紧急恢复",
+        toast=tr("自动回滚异常，请前往「导入与安全」页执行紧急恢复"),
     )
 
 
 def format_error_feedback(error: BaseException) -> ErrorFeedback:
-    """Map any exception into localized Chinese UI feedback copy.
+    """Map any exception into localized UI feedback copy.
 
     Args:
         error: Raised domain or runtime exception.
@@ -969,21 +1081,39 @@ def format_error_feedback(error: BaseException) -> ErrorFeedback:
     if isinstance(error, (SwitchFailedError, RollbackFailedError)):
         return _format_transaction_error(error)
     message = str(error).strip()
-    for exc_type, title, guidance, toast in _ERROR_TEMPLATES:
+    for exc_type, title, guidance, toast in _error_templates():
         if isinstance(error, exc_type):
             if exc_type is ValidationError and message:
                 return ErrorFeedback(
                     title=title,
                     detail=message,
-                    toast=f"{toast}：{message}",
+                    toast=tr(
+                        "{toast}：{message}", toast=toast, message=message
+                    ),
                 )
-            detail = f"{guidance}\n\n详情：{message}" if message else guidance
+            detail = (
+                tr(
+                    "{guidance}\n\n详情：{message}",
+                    guidance=guidance,
+                    message=message,
+                )
+                if message
+                else guidance
+            )
             return ErrorFeedback(title=title, detail=detail, toast=toast)
-    detail = f"执行操作时发生错误：{message}" if message else "发生未知错误。"
+    detail = (
+        tr("执行操作时发生错误：{message}", message=message)
+        if message
+        else tr("发生未知错误。")
+    )
     return ErrorFeedback(
-        title="操作未能完成",
+        title=tr("操作未能完成"),
         detail=detail,
-        toast=f"操作失败：{message}" if message else "操作失败",
+        toast=(
+            tr("操作失败：{message}", message=message)
+            if message
+            else tr("操作失败")
+        ),
     )
 
 
@@ -1035,16 +1165,20 @@ def _to_profile_row(
     is_locked = summary.locked or summary.profile_id in LOCKED_PROFILE_IDS
     badges: list[str] = []
     if summary.is_active:
-        badges.append("当前")
+        badges.append(tr("当前"))
     if is_locked:
-        badges.append("锁定")
+        badges.append(tr("锁定"))
     if not summary.is_valid:
-        badges.append("损坏")
+        badges.append(tr("损坏"))
     if missing_extensions:
-        badges.append(f"缺 {len(missing_extensions)} 项扩展")
+        badges.append(tr("缺 {count} 项扩展", count=len(missing_extensions)))
     subtitle = f"ID: {summary.profile_id}"
     if summary.problem:
-        subtitle = f"{subtitle} · 问题：{summary.problem}"
+        subtitle = tr(
+            "{subtitle} · 问题：{problem}",
+            subtitle=subtitle,
+            problem=summary.problem,
+        )
     return ProfileRowViewModel(
         profile_id=summary.profile_id,
         title=summary.name,
@@ -1077,8 +1211,8 @@ def build_my_profiles_view(
     if not rows:
         empty = EmptyStateViewModel(
             icon_name="folder-symbolic",
-            title="暂无已保存的主题方案",
-            description=(
+            title=tr("暂无已保存的主题方案"),
+            description=tr(
                 "请先前往「导入与安全」页备份原生基线，或运行 "
                 "theme-craft backup-native 锁定 Ubuntu 原生桌面。"
             ),
@@ -1101,15 +1235,21 @@ def format_store_status_summary(settings: AppSettings) -> str:
         Human-readable localized summary string.
     """
     if settings.store_source is StoreSource.REMOTE:
-        safe_catalog = redact_proxy_url(settings.catalog_url) or "未配置"
-        source_text = f"远程 HTTPS 仓库（{safe_catalog}）"
+        safe_catalog = redact_proxy_url(settings.catalog_url) or tr("未配置")
+        source_text = tr("远程 HTTPS 仓库（{catalog}）", catalog=safe_catalog)
     else:
-        source_text = "内置精选目录（离线可用）"
+        source_text = tr("内置精选目录（离线可用）")
     safe_proxy = redact_proxy_url(settings.proxy_url)
     proxy_text = (
-        f"HTTP 代理：{safe_proxy}" if safe_proxy else "网络代理：系统默认"
+        tr("HTTP 代理：{proxy}", proxy=safe_proxy)
+        if safe_proxy
+        else tr("网络代理：系统默认")
     )
-    return f"当前来源：{source_text} · {proxy_text}"
+    return tr(
+        "当前来源：{source} · {proxy}",
+        source=source_text,
+        proxy=proxy_text,
+    )
 
 
 def extract_store_tags(items: Sequence[StoreItem]) -> tuple[str, ...]:
@@ -1182,29 +1322,35 @@ def _to_store_card(
     is_active = item.item_id == active_id
     badges: list[str] = []
     if is_active:
-        badges.append("当前")
+        badges.append(tr("当前"))
     if is_installed:
-        badges.append("已安装")
+        badges.append(tr("已安装"))
     size_label = (
         format_byte_size(item.size_bytes)
         if item.size_bytes > 0
-        else "未知大小"
+        else tr("未知大小")
     )
-    author = item.author or "社区贡献者"
+    author = item.author or tr("社区贡献者")
     version = item.version or "1.0.0"
-    meta = f"v{version} · 作者：{author} · 大小：{size_label}"
+    meta = tr(
+        "v{version} · 作者：{author} · 大小：{size}",
+        version=version,
+        author=author,
+        size=size_label,
+    )
     return StoreCardViewModel(
         item_id=item.item_id,
         title=item.name,
         version=version,
         author=author,
-        description=item.description or "纯声明式精选桌面主题方案",
+        description=item.description or tr("纯声明式精选桌面主题方案"),
         size_label=size_label,
         metadata_line=meta,
         tags=item.tags,
         is_installed=is_installed,
         is_active=is_active,
         badges=tuple(badges),
+        action_label=tr("下载并安装"),
         missing_extensions=missing_extensions,
     )
 
@@ -1267,8 +1413,8 @@ def build_store_view(
     if not store.available:
         placeholder = EmptyStateViewModel(
             icon_name="system-software-install-symbolic",
-            title="主题商店即将推出",
-            description=(
+            title=tr("主题商店即将推出"),
+            description=tr(
                 "在线主题浏览、SHA-256 校验与安全解包将在第二期提供；"
                 "当前离线模式不发起任何网络请求。"
             ),
@@ -1326,8 +1472,10 @@ def build_store_view(
     )
     empty = EmptyStateViewModel(
         icon_name="edit-find-symbolic",
-        title="未找到匹配的精选主题方案",
-        description="请尝试调整搜索关键词，或将标签筛选切换回「全部风格」。",
+        title=tr("未找到匹配的精选主题方案"),
+        description=tr(
+            "请尝试调整搜索关键词，或将标签筛选切换回「全部风格」。"
+        ),
     )
     return StorePageViewModel(
         available=True,
@@ -1361,10 +1509,12 @@ def format_download_progress(
     if total_bytes > 0:
         fraction = min(1.0, done / total_bytes)
         percent = round(fraction * 100)
-        label = (
-            f"正在下载「{theme_name}」并校验 SHA-256："
-            f"{format_byte_size(done)} / {format_byte_size(total_bytes)} "
-            f"({percent}%)"
+        label = tr(
+            "正在下载「{name}」并校验 SHA-256：{done} / {total} ({percent}%)",
+            name=theme_name,
+            done=format_byte_size(done),
+            total=format_byte_size(total_bytes),
+            percent=percent,
         )
         return StoreDownloadProgressViewModel(
             fraction=fraction,
@@ -1374,7 +1524,11 @@ def format_download_progress(
     return StoreDownloadProgressViewModel(
         fraction=0.0,
         indeterminate=True,
-        label=f"正在下载「{theme_name}」：{format_byte_size(done)}",
+        label=tr(
+            "正在下载「{name}」：{done}",
+            name=theme_name,
+            done=format_byte_size(done),
+        ),
     )
 
 
@@ -1415,28 +1569,47 @@ def _validate_ui_url(
     if not cleaned:
         if allow_empty:
             return ""
-        raise ValidationError(f"{field_label}不能为空。")
+        raise ValidationError(tr("{field}不能为空。", field=field_label))
     safe_display = redact_proxy_url(cleaned)
     if len(cleaned) > _MAX_FORM_TEXT_LENGTH or any(
         ord(ch) <= _MIN_PRINTABLE_CODEPOINT for ch in cleaned
     ):
         raise ValidationError(
-            f"{field_label}包含非法空白或控制字符：{safe_display}"
+            tr(
+                "{field}包含非法空白或控制字符：{value}",
+                field=field_label,
+                value=safe_display,
+            )
         )
     parsed = urlsplit(cleaned)
     scheme = parsed.scheme.lower()
     if scheme not in allowed_schemes:
-        allowed = " 或 ".join(f"{s}://" for s in sorted(allowed_schemes))
+        allowed = tr(" 或 ").join(f"{s}://" for s in sorted(allowed_schemes))
         raise ValidationError(
-            f"{field_label}仅允许使用 {allowed} 协议：{safe_display}"
+            tr(
+                "{field}仅允许使用 {allowed} 协议：{value}",
+                field=field_label,
+                allowed=allowed,
+                value=safe_display,
+            )
         )
     if not parsed.hostname:
-        raise ValidationError(f"{field_label}缺少有效主机名：{safe_display}")
+        raise ValidationError(
+            tr(
+                "{field}缺少有效主机名：{value}",
+                field=field_label,
+                value=safe_display,
+            )
+        )
     try:
         _ = parsed.port
     except ValueError as error:
         raise ValidationError(
-            f"{field_label}端口号无效：{safe_display}"
+            tr(
+                "{field}端口号无效：{value}",
+                field=field_label,
+                value=safe_display,
+            )
         ) from error
     return urlunsplit(
         (scheme, parsed.netloc, parsed.path, parsed.query, parsed.fragment)
@@ -1468,18 +1641,18 @@ def validate_store_settings_form(
             source = StoreSource(raw_source.strip().lower())
         except ValueError as error:
             raise ValidationError(
-                f"不支持的商店目录来源：{raw_source!r}"
+                tr("不支持的商店目录来源：{source}", source=repr(raw_source))
             ) from error
 
     catalog_url = _validate_ui_url(
         raw_catalog_url,
-        field_label="远程目录 URL",
+        field_label=tr("远程目录 URL"),
         allowed_schemes=frozenset({"https"}),
         allow_empty=(source is StoreSource.BUILTIN),
     )
     proxy_url = _validate_ui_url(
         raw_proxy_url,
-        field_label="HTTP 代理地址",
+        field_label=tr("HTTP 代理地址"),
         allowed_schemes=frozenset({"http", "https"}),
         allow_empty=True,
     )
@@ -1524,8 +1697,8 @@ def build_import_security_view(
     labels = tuple(f"{ext.display_name} ({ext.uuid})" for ext in extensions)
     return ImportSecurityViewModel(
         icon_name="security-high-symbolic",
-        title="安全保护、恢复与本地导入",
-        description=(
+        title=tr("安全保护、恢复与本地导入"),
+        description=tr(
             "支持 15 秒自动回滚保护、原生基线备份与一键紧急恢复。"
             "Theme Craft 全程严格遵守以下安全红线："
         ),
@@ -1612,7 +1785,11 @@ def build_import_preflight_view(
         bool(initial_id) and initial_id in by_id
     )
     collision_notice = (
-        f"方案「{initial_id}」已存在，可修改下方目标 ID 重命名导入或开启覆盖。"
+        tr(
+            "方案「{profile_id}」已存在，可修改下方目标 ID 重命名导入"
+            "或开启覆盖。",
+            profile_id=initial_id,
+        )
         if report.is_safe and has_collision
         else ""
     )
@@ -1628,16 +1805,17 @@ def build_import_preflight_view(
         for issue in report.warnings
         if issue.code not in {"profile-exists", "extension-missing"}
     )
-    size_summary = (
-        f"归档 {format_byte_size(report.archive_bytes)} · "
-        f"解压后 {format_byte_size(report.total_uncompressed_bytes)}"
-        f"（共 {report.file_count} 个文件）"
+    size_summary = tr(
+        "归档 {archive} · 解压后 {uncompressed}（共 {count} 个文件）",
+        archive=format_byte_size(report.archive_bytes),
+        uncompressed=format_byte_size(report.total_uncompressed_bytes),
+        count=report.file_count,
     )
-    status_badge = "安全通过" if report.is_safe else "已拦截"
+    status_badge = tr("安全通过") if report.is_safe else tr("已拦截")
     status_summary = (
-        "已通过防路径穿越、防压缩炸弹、禁脚本与清单结构校验"
+        tr("已通过防路径穿越、防压缩炸弹、禁脚本与清单结构校验")
         if report.is_safe
-        else "检测到安全风险或清单校验错误，已阻止导入"
+        else tr("检测到安全风险或清单校验错误，已阻止导入")
     )
     return ImportPreflightViewModel(
         archive_name=report.archive_path.name,
@@ -1645,10 +1823,10 @@ def build_import_preflight_view(
         status_badge=status_badge,
         status_summary=status_summary,
         initial_profile_id=initial_id,
-        name=report.name or "（无法解析方案名称）",
-        author=report.author or "未署名",
-        description=report.description or "无描述",
-        version=report.version or "未知",
+        name=report.name or tr("（无法解析方案名称）"),
+        author=report.author or tr("未署名"),
+        description=report.description or tr("无描述"),
+        version=report.version or tr("未知"),
         size_summary=size_summary,
         has_collision=has_collision,
         collision_notice=collision_notice,
@@ -1691,17 +1869,25 @@ def validate_import_target_form(
     target_id = raw_target_id.strip()
     if not target_id or not PROFILE_ID_PATTERN.fullmatch(target_id):
         raise InvalidProfileIdError(
-            f"非法方案 ID {target_id!r}：仅允许小写字母、数字和连字符"
-            "（1-64 位，且首尾不能为连字符）。"
+            tr(
+                "非法方案 ID {profile_id}：仅允许小写字母、数字和连字符"
+                "（1-64 位，且首尾不能为连字符）。",
+                profile_id=repr(target_id),
+            )
         )
     if target_id in LOCKED_PROFILE_IDS:
         raise ProfileLockedError(
-            f"方案「{target_id}」为受保护的锁定方案，禁止导入覆盖。"
+            tr(
+                "方案「{profile_id}」为受保护的锁定方案，禁止导入覆盖。",
+                profile_id=target_id,
+            )
         )
     by_id = _known_existing_map(existing_profiles)
     existing = by_id.get(target_id)
     if existing is not None and _is_row_locked(existing):
-        raise ProfileLockedError(f"方案「{target_id}」已锁定，禁止覆盖。")
+        raise ProfileLockedError(
+            tr("方案「{profile_id}」已锁定，禁止覆盖。", profile_id=target_id)
+        )
     collides = existing is not None or (
         existing_profiles is None
         and target_id == report.profile_id
@@ -1709,21 +1895,24 @@ def validate_import_target_form(
     )
     if collides and not overwrite:
         raise ProfileExistsError(
-            f"方案「{target_id}」已存在，"
-            "请修改目标方案 ID 或开启覆盖已有方案。"
+            tr(
+                "方案「{profile_id}」已存在，"
+                "请修改目标方案 ID 或开启覆盖已有方案。",
+                profile_id=target_id,
+            )
         )
     return ImportTargetRequest(target_id=target_id, overwrite=overwrite)
 
 
 def _raise_preflight_blocker(report: ImportInspectionReport) -> None:
     """Raise the matching domain error for an unsafe preflight report."""
-    details = "；".join(issue.message for issue in report.errors)
+    details = tr("；").join(issue.message for issue in report.errors)
     codes = {issue.code for issue in report.errors}
     if codes & _UNSAFE_REPORT_CODES:
-        raise UnsafePackageError(details or "归档包触发安全红线")
+        raise UnsafePackageError(details or tr("归档包触发安全红线"))
     if "locked-profile" in codes:
-        raise ProfileLockedError(details or "目标方案已锁定")
-    raise PackageError(details or "归档包未通过校验")
+        raise ProfileLockedError(details or tr("目标方案已锁定"))
+    raise PackageError(details or tr("归档包未通过校验"))
 
 
 def validate_gui_archive_argument(raw_path: str | Path) -> Path:
@@ -1741,16 +1930,24 @@ def validate_gui_archive_argument(raw_path: str | Path) -> Path:
     """
     text = str(raw_path).strip()
     if not text or "\x00" in text:
-        raise ValidationError("待打开的主题归档包路径不能为空。")
+        raise ValidationError(tr("待打开的主题归档包路径不能为空。"))
     candidate = Path(text).expanduser()
     if not candidate.name.lower().endswith(PACKAGE_EXTENSION):
         raise ValidationError(
-            f"仅支持打开 {PACKAGE_EXTENSION} 主题归档包：{candidate.name}"
+            tr(
+                "仅支持打开 {ext} 主题归档包：{name}",
+                ext=PACKAGE_EXTENSION,
+                name=candidate.name,
+            )
         )
     if not candidate.exists():
-        raise ValidationError(f"未找到指定的主题归档包文件：{candidate}")
+        raise ValidationError(
+            tr("未找到指定的主题归档包文件：{path}", path=candidate)
+        )
     if not candidate.is_file():
-        raise ValidationError(f"主题归档包路径不是普通文件：{candidate}")
+        raise ValidationError(
+            tr("主题归档包路径不是普通文件：{path}", path=candidate)
+        )
     return candidate.resolve()
 
 
@@ -1774,8 +1971,10 @@ def resolve_gui_launch_options(
     """
     if safe_mode and archive_path is not None:
         raise ValidationError(
-            "安全模式（--safe-mode）下不支持直接打开主题归档包，"
-            "请先进入正常模式后再打开。"
+            tr(
+                "安全模式（--safe-mode）下不支持直接打开主题归档包，"
+                "请先进入正常模式后再打开。"
+            )
         )
     validated = (
         validate_gui_archive_argument(archive_path)
@@ -1821,16 +2020,21 @@ def build_diagnostics_view(
         return DiagnosticsViewModel(
             crash_logging_enabled=False,
             log_count=0,
-            logs_dir="（未初始化）",
-            status_subtitle="当前共 0 份脱敏日志",
+            logs_dir=tr("（未初始化）"),
+            status_subtitle=tr("当前共 0 份脱敏日志"),
             can_clear=False,
         )
     enabled = service.get_settings().crash_logging_enabled
     logs = service.list_crash_logs()
     count = len(logs)
     logs_dir = str(service.paths.logs_dir)
-    state_label = "已开启记录" if enabled else "默认关闭（零写入）"
-    subtitle = f"{state_label} · 当前共 {count} 份日志 · 目录：{logs_dir}"
+    state_label = tr("已开启记录") if enabled else tr("默认关闭（零写入）")
+    subtitle = tr(
+        "{state} · 当前共 {count} 份日志 · 目录：{logs_dir}",
+        state=state_label,
+        count=count,
+        logs_dir=logs_dir,
+    )
     return DiagnosticsViewModel(
         crash_logging_enabled=enabled,
         log_count=count,
@@ -1847,17 +2051,29 @@ def _desktop_status_copy(
     base = str(status.xdg_data_home)
     if status.is_installed:
         return (
-            "已注册",
-            f"已注册应用快捷方式与 .utheme.zip 双击预检关联（目录：{base}）",
+            tr("已注册"),
+            tr(
+                "已注册应用快捷方式与 .utheme.zip 双击预检关联"
+                "（目录：{base}）",
+                base=base,
+            ),
         )
     if status.has_any_file:
         return (
-            "部分注册",
-            f"检测到部分桌面集成文件缺失，可点击重新注册修复（目录：{base}）",
+            tr("部分注册"),
+            tr(
+                "检测到部分桌面集成文件缺失，可点击重新注册修复"
+                "（目录：{base}）",
+                base=base,
+            ),
         )
     return (
-        "未注册",
-        f"尚未注册用户态桌面快捷方式与 .utheme.zip 双击关联（目录：{base}）",
+        tr("未注册"),
+        tr(
+            "尚未注册用户态桌面快捷方式与 .utheme.zip 双击关联"
+            "（目录：{base}）",
+            base=base,
+        ),
     )
 
 
@@ -1876,9 +2092,9 @@ def build_desktop_integration_view(
         return DesktopIntegrationViewModel(
             is_installed=False,
             has_any_file=False,
-            status_badge="未注册",
-            status_subtitle="尚未连接桌面服务",
-            install_label="一键注册",
+            status_badge=tr("未注册"),
+            status_subtitle=tr("尚未连接桌面服务"),
+            install_label=tr("一键注册"),
             can_install=False,
             can_uninstall=False,
         )
@@ -1889,7 +2105,9 @@ def build_desktop_integration_view(
         has_any_file=status.has_any_file,
         status_badge=badge,
         status_subtitle=subtitle,
-        install_label="重新注册" if status.is_installed else "一键注册",
+        install_label=(
+            tr("重新注册") if status.is_installed else tr("一键注册")
+        ),
         can_install=True,
         can_uninstall=status.has_any_file,
     )
@@ -1913,43 +2131,46 @@ def build_safe_mode_view(
     has_baseline = service.has_native_baseline()
     snapshot_ok = status.snapshot_available
     rollback_sub = (
-        "立即撤销最近一次主题切换，还原切换前的外观与托管扩展状态"
+        tr("立即撤销最近一次主题切换，还原切换前的外观与托管扩展状态")
         if snapshot_ok
-        else "当前暂无可用的切换前快照（可直接恢复 Ubuntu 原生基线）"
+        else tr("当前暂无可用的切换前快照（可直接恢复 Ubuntu 原生基线）")
     )
     native_sub = (
-        f"一键切回锁定的 {NATIVE_PROFILE_ID} 原生方案，还原外观与受管 GTK4"
+        tr(
+            "一键切回锁定的 {native_id} 原生方案，还原外观与受管 GTK4",
+            native_id=NATIVE_PROFILE_ID,
+        )
         if has_baseline
-        else "尚未检测到原生桌面基线备份，请先进入主界面捕获基线"
+        else tr("尚未检测到原生桌面基线备份，请先进入主界面捕获基线")
     )
     actions = (
         SafeModeActionViewModel(
             action_id="rollback",
-            title="回滚到切换前快照",
+            title=tr("回滚到切换前快照"),
             subtitle=rollback_sub,
-            button_label="立即回滚",
+            button_label=tr("立即回滚"),
             enabled=snapshot_ok,
         ),
         SafeModeActionViewModel(
             action_id="restore-native",
-            title="恢复 Ubuntu 原生基线",
+            title=tr("恢复 Ubuntu 原生基线"),
             subtitle=native_sub,
-            button_label="恢复原生",
+            button_label=tr("恢复原生"),
             enabled=has_baseline,
         ),
         SafeModeActionViewModel(
             action_id="disable-extensions",
-            title="紧急熔断全部用户扩展",
-            subtitle=(
+            title=tr("紧急熔断全部用户扩展"),
+            subtitle=tr(
                 "将 org.gnome.shell disable-user-extensions 设为 true，"
                 "立即停用所有第三方 GNOME 用户扩展以解除壳层冲突"
             ),
-            button_label="紧急熔断",
+            button_label=tr("紧急熔断"),
             enabled=True,
             destructive=True,
             requires_confirm=True,
-            confirm_heading="确认紧急熔断全部用户扩展？",
-            confirm_body=(
+            confirm_heading=tr("确认紧急熔断全部用户扩展？"),
+            confirm_body=tr(
                 "该操作将暂时关闭当前账号下的全部 GNOME 用户扩展"
                 "（disable-user-extensions = true），直至您在 GNOME「扩展」"
                 "应用中手动重新开启总开关。确定立即熔断吗？"
@@ -1957,19 +2178,22 @@ def build_safe_mode_view(
         ),
         SafeModeActionViewModel(
             action_id="continue-normal",
-            title="以正常模式继续进入主界面",
-            subtitle="关闭安全模式急救台，加载完整的三页主题管理与商店界面",
-            button_label="进入主界面",
+            title=tr("以正常模式继续进入主界面"),
+            subtitle=tr(
+                "关闭安全模式急救台，加载完整的三页主题管理与商店界面"
+            ),
+            button_label=tr("进入主界面"),
             enabled=True,
         ),
     )
-    active_label = status.active_profile_id or "未设置"
+    active_label = status.active_profile_id or tr("未设置")
     return SafeModeViewModel(
-        title="Theme Craft 安全模式",
-        headline="安全模式急救台（已跳过商店与网络初始化）",
-        description=(
-            f"当前激活方案：{active_label}。如果桌面主题或扩展出现显示异常，"
-            "请按需执行以下本地急救操作："
+        title=tr("Theme Craft 安全模式"),
+        headline=tr("安全模式急救台（已跳过商店与网络初始化）"),
+        description=tr(
+            "当前激活方案：{active}。如果桌面主题或扩展出现显示异常，"
+            "请按需执行以下本地急救操作：",
+            active=active_label,
         ),
         active_profile_id=status.active_profile_id,
         snapshot_available=snapshot_ok,
@@ -2276,9 +2500,55 @@ _OWNERSHIP_LABELS: dict[ExtensionOwnership, str] = {
 }
 
 
+def _slot_label(slot: ExtensionSlot) -> str:
+    """Return the localized slot badge label for ``slot``."""
+    mapping = {
+        ExtensionSlot.DOCK: tr("槽位: Dock/任务栏"),
+        ExtensionSlot.BLUR: tr("槽位: 毛玻璃"),
+        ExtensionSlot.CORNERS: tr("槽位: 窗口圆角"),
+        ExtensionSlot.MENU: tr("槽位: 应用菜单"),
+        ExtensionSlot.THEME: tr("槽位: Shell 主题"),
+        ExtensionSlot.PANEL: tr("槽位: 面板微调"),
+        ExtensionSlot.TILING: tr("槽位: 窗口平铺"),
+        ExtensionSlot.EFFECTS: tr("槽位: 窗口动效"),
+    }
+    return mapping[slot]
+
+
+def _ownership_label(ownership: ExtensionOwnership) -> str:
+    """Return the localized ownership badge label for ``ownership``."""
+    mapping = {
+        ExtensionOwnership.TOOL: tr("本工具安装"),
+        ExtensionOwnership.SYSTEM_OR_USER: tr("系统/用户预装"),
+        ExtensionOwnership.NOT_INSTALLED: tr("未安装"),
+    }
+    return mapping[ownership]
+
+
 def list_tweak_preset_choices() -> tuple[TweakPresetChoiceViewModel, ...]:
     """Return the four TranslucentTB-inspired visual presets."""
-    return TWEAK_PRESET_CHOICES
+    return (
+        TweakPresetChoiceViewModel(
+            TweakPreset.NATIVE,
+            tr("原生默认"),
+            tr("还原 Ubuntu 默认实色/半透顶栏与 Dock 观感"),
+        ),
+        TweakPresetChoiceViewModel(
+            TweakPreset.CLEAR,
+            tr("全透明"),
+            tr("顶栏与 Dock 背景完全透明，最大化呈现桌面壁纸"),
+        ),
+        TweakPresetChoiceViewModel(
+            TweakPreset.ACRYLIC,
+            tr("毛玻璃亚克力"),
+            tr("高质感高斯模糊毛玻璃顶栏与亚克力半透 Dock"),
+        ),
+        TweakPresetChoiceViewModel(
+            TweakPreset.DYNAMIC,
+            tr("动态自适应"),
+            tr("桌面空闲时通透毛玻璃，窗口最大化时自动变回实色"),
+        ),
+    )
 
 
 def transparency_mode_from_index(index: int) -> DockTransparencyMode:
@@ -2323,21 +2593,30 @@ def _build_dirty_banner(tweak_state: TweakStateReport) -> DirtyBannerViewModel:
     """Construct the top dirty-state warning bar view model."""
     count = len(tweak_state.overrides)
     active = tweak_state.active_profile_id
-    base_label = active or "未激活方案"
+    base_label = active or tr("未激活方案")
     if tweak_state.active_profile_locked:
-        tooltip = (
-            f"当前方案「{base_label}」受安全红线锁定保护，不可覆盖；"
-            "请点击「另存为新方案」。"
+        tooltip = tr(
+            "当前方案「{base}」受安全红线锁定保护，不可覆盖；"
+            "请点击「另存为新方案」。",
+            base=base_label,
         )
     elif active is None:
-        tooltip = "当前尚未激活任何方案，请点击「另存为新方案」。"
+        tooltip = tr("当前尚未激活任何方案，请点击「另存为新方案」。")
     else:
-        tooltip = f"将 {count} 项微调合并写入方案「{base_label}」"
+        tooltip = tr(
+            "将 {count} 项微调合并写入方案「{base}」",
+            count=count,
+            base=base_label,
+        )
     return DirtyBannerViewModel(
         visible=tweak_state.is_dirty,
         override_count=count,
-        headline=f"存在 {count} 项未保存的实时视觉微调（基线：{base_label}）",
-        subtitle=(
+        headline=tr(
+            "存在 {count} 项未保存的实时视觉微调（基线：{base}）",
+            count=count,
+            base=base_label,
+        ),
+        subtitle=tr(
             "实时微调仅保存在独立覆盖层，不会污染原方案；"
             "您可合入当前解锁方案、另存为新方案或一键还原放弃。"
         ),
@@ -2437,15 +2716,19 @@ def summarize_visual_controls(
     """Format a compact one-line summary for the collapsed visual expander."""
     pct = round(background_opacity * 100)
     if transparency_mode is DockTransparencyMode.FIXED:
-        mode_part = f"固定透明 {pct}%"
+        mode_part = tr("固定透明 {pct}%", pct=pct)
     elif transparency_mode is DockTransparencyMode.DYNAMIC:
-        mode_part = f"动态透明 {pct}%"
+        mode_part = tr("动态透明 {pct}%", pct=pct)
     else:
-        mode_part = "原生默认透明"
-    panel_part = f"顶栏模糊 {panel_sigma}" if panel_blur else "顶栏未模糊"
+        mode_part = tr("原生默认透明")
+    panel_part = (
+        tr("顶栏模糊 {sigma}", sigma=panel_sigma)
+        if panel_blur
+        else tr("顶栏未模糊")
+    )
     parts = [mode_part, panel_part]
     if dock_blur:
-        parts.append(f"Dock 模糊 {dock_sigma}")
+        parts.append(tr("Dock 模糊 {sigma}", sigma=dock_sigma))
     return " · ".join(parts)
 
 
@@ -2458,14 +2741,14 @@ def summarize_dock_feel(
     """Format a compact one-line summary for the Dock feel expander."""
     enabled: list[str] = []
     if click_minimize:
-        enabled.append("点击最小化")
+        enabled.append(tr("点击最小化"))
     if floating_island:
-        enabled.append("底部悬浮岛")
+        enabled.append(tr("底部悬浮岛"))
     if smart_autohide:
-        enabled.append("智能避让隐藏")
+        enabled.append(tr("智能避让隐藏"))
     if not enabled:
-        return "全部为默认行为（点击展开快捷开关）"
-    return "已开启：" + " · ".join(enabled)
+        return tr("全部为默认行为（点击展开快捷开关）")
+    return tr("已开启：{items}", items=" · ".join(enabled))
 
 
 def _build_blur_notice(tweak_state: TweakStateReport) -> tuple[bool, str]:
@@ -2473,20 +2756,27 @@ def _build_blur_notice(tweak_state: TweakStateReport) -> tuple[bool, str]:
     if tweak_state.blur_pending:
         return (
             False,
-            "Blur my Shell 已下载落盘，"
-            "请注销并重新登录桌面会话后即可启用毛玻璃特效。",
+            tr(
+                "Blur my Shell 已下载落盘，"
+                "请注销并重新登录桌面会话后即可启用毛玻璃特效。"
+            ),
         )
     if not tweak_state.blur_installed:
         return (
             True,
-            "检测到本机尚未安装 Blur my Shell 扩展；顶栏与 Dock 毛玻璃效果"
-            "需在下方托管扩展区一键安装并启用后方可见效。",
+            tr(
+                "检测到本机尚未安装 Blur my Shell 扩展；"
+                "顶栏与 Dock 毛玻璃效果"
+                "需在下方托管扩展区一键安装并启用后方可见效。"
+            ),
         )
     if not tweak_state.blur_enabled:
         return (
             False,
-            "Blur my Shell 已安装但当前处于停用状态，"
-            "可在下方托管扩展区一键启用。",
+            tr(
+                "Blur my Shell 已安装但当前处于停用状态，"
+                "可在下方托管扩展区一键启用。"
+            ),
         )
     return (False, "")
 
@@ -2509,29 +2799,36 @@ def _to_extension_row_vm(
     item: ManagedExtensionDetail,
 ) -> ManagedExtensionRowViewModel:
     """Convert one :class:`ManagedExtensionDetail` to a UI row view model."""
-    slot_badge = _SLOT_LABELS[item.slot]
-    ownership_badge = _OWNERSHIP_LABELS[item.ownership]
+    slot_badge = _slot_label(item.slot)
+    ownership_badge = _ownership_label(item.ownership)
     if item.enabled:
-        status_badge = "已启用"
+        status_badge = tr("已启用")
     elif item.pending_enable:
-        status_badge = "待重登生效"
+        status_badge = tr("待重登生效")
     elif item.installed:
-        status_badge = "已停用"
+        status_badge = tr("已停用")
     else:
-        status_badge = "未安装"
+        status_badge = tr("未安装")
 
     can_install = not item.installed and not item.pending_enable
     can_toggle = item.installed
-    toggle_label = "停用" if item.enabled else "启用"
+    toggle_label = tr("停用") if item.enabled else tr("启用")
     can_clean = (
         item.installed
         or item.pending_enable
         or (item.ownership is ExtensionOwnership.TOOL)
     )
     clean_label = (
-        "卸载清除" if item.ownership is ExtensionOwnership.TOOL else "重置停用"
+        tr("卸载清除")
+        if item.ownership is ExtensionOwnership.TOOL
+        else tr("重置停用")
     )
-    subtitle = f"{item.uuid} · {slot_badge} · 来源：{ownership_badge}"
+    subtitle = tr(
+        "{uuid} · {slot} · 来源：{ownership}",
+        uuid=item.uuid,
+        slot=slot_badge,
+        ownership=ownership_badge,
+    )
     return ManagedExtensionRowViewModel(
         uuid=item.uuid,
         display_name=item.display_name,
@@ -2561,14 +2858,17 @@ def build_tweaker_page_view(
     ext_rows = tuple(_to_extension_row_vm(item) for item in overview.items)
     pending_count = len(overview.pending_enable)
     reconcile_sub = (
-        f"当前有 {pending_count} 项新装扩展等待注销重登后启用；"
-        "重登后可点击「同步启用」立即激活。"
+        tr(
+            "当前有 {count} 项新装扩展等待注销重登后启用；"
+            "重登后可点击「同步启用」立即激活。",
+            count=pending_count,
+        )
         if pending_count > 0
-        else "所有托管扩展队列已同步就绪。"
+        else tr("所有托管扩展队列已同步就绪。")
     )
     return TweakerPageViewModel(
         dirty_banner=_build_dirty_banner(tweak_state),
-        presets=TWEAK_PRESET_CHOICES,
+        presets=list_tweak_preset_choices(),
         controls=_extract_controls_view(tweak_state),
         extensions=ext_rows,
         pending_count=pending_count,
@@ -2592,31 +2892,45 @@ def build_extension_install_confirm_view(
     pendings = tuple(_format_ext_label(u) for u in plan.pending_relogin)
 
     sections: list[str] = [
-        "仅从官方 HTTPS 仓库 extensions.gnome.org 下载白名单扩展，"
-        "并在安装前校验路径安全、无符号链接及 metadata.json UUID 一致性。"
+        tr(
+            "仅从官方 HTTPS 仓库 extensions.gnome.org 下载白名单扩展，"
+            "并在安装前校验路径安全、无符号链接及 metadata.json UUID 一致性。"
+        )
     ]
     if downloads:
-        sections.append("• 需下载安装：\n  " + "\n  ".join(downloads))
+        sections.append(
+            tr("• 需下载安装：\n  {items}", items="\n  ".join(downloads))
+        )
     if enables:
-        sections.append("• 已装将启用：\n  " + "\n  ".join(enables))
+        sections.append(
+            tr("• 已装将启用：\n  {items}", items="\n  ".join(enables))
+        )
     if disables:
-        sections.append("• 切换将自动停用：\n  " + "\n  ".join(disables))
+        sections.append(
+            tr("• 切换将自动停用：\n  {items}", items="\n  ".join(disables))
+        )
     if pendings:
-        sections.append("• 待重登生效：\n  " + "\n  ".join(pendings))
+        sections.append(
+            tr("• 待重登生效：\n  {items}", items="\n  ".join(pendings))
+        )
     if plan.relogin_required:
         sections.append(
-            "Wayland 会话提示：新下载落盘的扩展在当前 Wayland 会话中无法由 "
-            "GNOME Shell 热加载，下载完成后需注销并重新登录桌面方可生效。"
+            tr(
+                "Wayland 会话提示：新下载落盘的扩展在当前 Wayland 会话中"
+                "无法由 GNOME Shell 热加载，下载完成后需注销并重新登录桌面"
+                "方可生效。"
+            )
         )
     return ExtensionInstallConfirmViewModel(
-        heading="托管扩展部署前声明确认",
+        heading=tr("托管扩展部署前声明确认"),
         body="\n\n".join(sections),
-        confirm_label="确认下载并安装" if downloads else "确认执行",
+        confirm_label=(tr("确认下载并安装") if downloads else tr("确认执行")),
         to_download=downloads,
         to_enable=enables,
         to_disable=disables,
         pending_relogin=pendings,
         relogin_required=plan.relogin_required,
+        cancel_label=tr("取消"),
     )
 
 
@@ -2654,9 +2968,13 @@ def build_missing_extensions_prompt_view(
     display_name = profile_name.strip() or plan.target_label
     return replace(
         base,
-        heading=f"方案「{display_name}」缺少 {missing_count} 项配套扩展",
-        confirm_label="立即下载安装",
-        cancel_label="暂不安装",
+        heading=tr(
+            "方案「{name}」缺少 {count} 项配套扩展",
+            name=display_name,
+            count=missing_count,
+        ),
+        confirm_label=tr("立即下载安装"),
+        cancel_label=tr("暂不安装"),
     )
 
 
@@ -2668,25 +2986,27 @@ def build_extension_clean_confirm_view(
     if row.ownership is ExtensionOwnership.TOOL:
         return ExtensionCleanConfirmViewModel(
             uuid=row.uuid,
-            heading=f"确认卸载托管扩展「{row.display_name}」？",
-            body=(
-                f"扩展 {label} 确由 Theme Craft 下载安装"
+            heading=tr("确认卸载托管扩展「{name}」？", name=row.display_name),
+            body=tr(
+                "扩展 {label} 确由 Theme Craft 下载安装"
                 "（已登记在所有权账本）。\n"
                 "确认后将调用 gnome-extensions uninstall 卸载扩展文件、"
-                "重置关联白名单 dconf 配置并从账本移除。"
+                "重置关联白名单 dconf 配置并从账本移除。",
+                label=label,
             ),
-            confirm_label="确认卸载",
+            confirm_label=tr("确认卸载"),
             destructive=True,
         )
     return ExtensionCleanConfirmViewModel(
         uuid=row.uuid,
-        heading=f"确认停用并重置「{row.display_name}」？",
-        body=(
-            f"扩展 {label} 属于系统预装或您自行安装的扩展，受所有权账本保护，"
+        heading=tr("确认停用并重置「{name}」？", name=row.display_name),
+        body=tr(
+            "扩展 {label} 属于系统预装或您自行安装的扩展，受所有权账本保护，"
             "Theme Craft 绝不删除其磁盘文件。\n"
             "确认后将安全降级为：停用该扩展，"
-            "并将其托管白名单 dconf 键还原为默认值。"
+            "并将其托管白名单 dconf 键还原为默认值。",
+            label=label,
         ),
-        confirm_label="停用并重置配置",
+        confirm_label=tr("停用并重置配置"),
         destructive=False,
     )

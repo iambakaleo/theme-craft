@@ -12,7 +12,11 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from theme_craft.core.service import ThemeCraftService  # noqa: E402
-from theme_craft.ui.async_runner import BackgroundTaskRunner  # noqa: E402
+from theme_craft.ui.async_runner import (  # noqa: E402
+    BackgroundTaskRunner,
+    BusyListener,
+)
+from theme_craft.ui.i18n import tr  # noqa: E402
 from theme_craft.ui.presenters import (  # noqa: E402
     ErrorFeedback,
     format_error_feedback,
@@ -44,6 +48,8 @@ class UiContext:
         service: ThemeCraftService,
         parent_widget: Gtk.Widget,
         toast_overlay: Adw.ToastOverlay | None = None,
+        *,
+        on_language_changed: Callable[[str], None] | None = None,
     ) -> None:
         """Initialise shared UI coordination state.
 
@@ -51,10 +57,13 @@ class UiContext:
             service: Core facade instance.
             parent_widget: Root window or page widget hosting dialogs.
             toast_overlay: Optional window-level ``Adw.ToastOverlay``.
+            on_language_changed: Optional window callback invoked when the
+                UI language changes and pages should be rebuilt on idle.
         """
         self._service = service
         self._parent = parent_widget
         self._toast_overlay = toast_overlay
+        self._on_language_changed = on_language_changed
         self._runner = BackgroundTaskRunner(
             schedule_on_gtk_main,
             error_logger=lambda err, lbl: service.record_crash(
@@ -62,6 +71,8 @@ class UiContext:
             ),
         )
         self._refresh_hooks: list[Callable[[], None]] = []
+        self._cleanup_hooks: list[Callable[[], None]] = []
+        self._page_busy_listeners: list[BusyListener] = []
         self.auto_rollback_enabled = True
 
     @property
@@ -86,6 +97,42 @@ class UiContext:
             callback: Zero-argument refresh handler.
         """
         self._refresh_hooks.append(callback)
+
+    def register_cleanup(self, callback: Callable[[], None]) -> None:
+        """Register a page cleanup callback run before UI hot-reload.
+
+        Args:
+            callback: Zero-argument cleanup handler (e.g. cancelling timers).
+        """
+        self._cleanup_hooks.append(callback)
+
+    def register_page_busy(self, listener: BusyListener) -> None:
+        """Subscribe a page-scoped busy listener cleared on UI rebuild.
+
+        Args:
+            listener: Callback receiving ``(is_busy, label)``.
+        """
+        self._page_busy_listeners.append(listener)
+        self._runner.subscribe_busy(listener)
+
+    def reset_page_hooks(self) -> None:
+        """Run page cleanups and detach page-scoped hooks before rebuild."""
+        for cleanup in self._cleanup_hooks:
+            cleanup()
+        self._cleanup_hooks.clear()
+        self._refresh_hooks.clear()
+        for listener in self._page_busy_listeners:
+            self._runner.unsubscribe_busy(listener)
+        self._page_busy_listeners.clear()
+
+    def request_language_reload(self, language_setting: str) -> None:
+        """Request an idle-scheduled window rebuild for a new UI language.
+
+        Args:
+            language_setting: Newly persisted language preference.
+        """
+        if self._on_language_changed is not None:
+            self._on_language_changed(language_setting)
 
     def refresh_all(self) -> None:
         """Trigger every registered tab refresh callback."""
@@ -120,7 +167,7 @@ class UiContext:
             heading=feedback.title,
             body=feedback.detail,
         )
-        dialog.add_response("close", "知道了")
+        dialog.add_response("close", tr("知道了"))
         dialog.set_default_response("close")
         dialog.set_close_response("close")
         dialog.present(self._parent)
@@ -159,5 +206,5 @@ class UiContext:
             on_error=_handle_err,
         )
         if not started:
-            self.show_toast("当前已有后台任务正在执行，请稍候。")
+            self.show_toast(tr("当前已有后台任务正在执行，请稍候。"))
         return started

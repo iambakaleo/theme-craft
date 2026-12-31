@@ -16,6 +16,11 @@ from theme_craft.errors import ThemeCraftError  # noqa: E402
 from theme_craft.models import SwitchOptions, SwitchReport  # noqa: E402
 from theme_craft.ui.context import UiContext  # noqa: E402
 from theme_craft.ui.dialogs import present_confirm_dialog  # noqa: E402
+from theme_craft.ui.i18n import (  # noqa: E402
+    DEFAULT_UI_LANGUAGE,
+    set_ui_language,
+    tr,
+)
 from theme_craft.ui.presenters import (  # noqa: E402
     SafeModeActionViewModel,
     build_safe_mode_view,
@@ -39,9 +44,15 @@ class SafeModeWindow(Adw.ApplicationWindow):
             service: Core facade instance.
             on_continue_normal: Callback opening the full ``MainWindow``.
         """
+        try:
+            saved_lang = service.get_settings().ui_language
+        except ThemeCraftError:
+            saved_lang = DEFAULT_UI_LANGUAGE
+        set_ui_language(saved_lang)
+
         super().__init__(
             application=application,
-            title="Theme Craft 安全模式",
+            title=tr("Theme Craft 安全模式"),
             default_width=680,
             default_height=560,
         )
@@ -62,15 +73,15 @@ class SafeModeWindow(Adw.ApplicationWindow):
         self._ctx.runner.subscribe_busy(self._on_busy_changed)
 
         self._crash_switch = Adw.SwitchRow(
-            title="记录本地脱敏崩溃日志（默认关闭）",
-            subtitle=(
+            title=tr("记录本地脱敏崩溃日志（默认关闭）"),
+            subtitle=tr(
                 "开启后最多保留最近 5 份异常堆栈，自动抹除代理密码与主目录"
             ),
         )
-        self._crash_status_row = Adw.ActionRow(title="本地崩溃日志状态")
+        self._crash_status_row = Adw.ActionRow(title=tr("本地崩溃日志状态"))
         self._crash_status_row.set_use_markup(False)
         self._clear_logs_btn = Gtk.Button(
-            label="清空崩溃日志",
+            label=tr("清空崩溃日志"),
             valign=Gtk.Align.CENTER,
         )
         self._emergency_group = Adw.PreferencesGroup()
@@ -96,8 +107,8 @@ class SafeModeWindow(Adw.ApplicationWindow):
             self._emergency_group.add(row)
 
         diag_group = Adw.PreferencesGroup(
-            title="诊断与崩溃日志",
-            description="崩溃日志保存在本地状态目录，默认关闭零写入。",
+            title=tr("诊断与崩溃日志"),
+            description=tr("崩溃日志保存在本地状态目录，默认关闭零写入。"),
         )
         self._crash_switch.connect(
             "notify::active", self._on_crash_switch_toggled
@@ -170,7 +181,7 @@ class SafeModeWindow(Adw.ApplicationWindow):
     def _on_busy_changed(self, is_busy: bool, label: str) -> None:
         """Show or hide progress banner and refresh widget sensitivity."""
         if is_busy:
-            self._busy_banner.set_title(f"{label}，请稍候…")
+            self._busy_banner.set_title(tr("{label}，请稍候…", label=label))
             self._busy_banner.set_revealed(True)
         else:
             self._busy_banner.set_revealed(False)
@@ -193,12 +204,15 @@ class SafeModeWindow(Adw.ApplicationWindow):
         def _done(report: SwitchReport) -> None:
             target = report.plan.profile_id
             self._ctx.show_toast(
-                f"已回滚至切换前快照（目标方案：{target}）",
+                tr(
+                    "已回滚至切换前快照（目标方案：{target}）",
+                    target=target,
+                ),
                 timeout=5,
             )
 
         self._ctx.run_task(
-            "正在回滚到切换前快照",
+            tr("正在回滚到切换前快照"),
             self._service.rollback,
             on_done=_done,
         )
@@ -214,12 +228,15 @@ class SafeModeWindow(Adw.ApplicationWindow):
         def _done(report: SwitchReport) -> None:
             steps = report.executed_actions
             self._ctx.show_toast(
-                f"已恢复至 Ubuntu 原生基线（共执行 {steps} 步）",
+                tr(
+                    "已恢复至 Ubuntu 原生基线（共执行 {steps} 步）",
+                    steps=steps,
+                ),
                 timeout=5,
             )
 
         self._ctx.run_task(
-            "正在恢复 Ubuntu 原生桌面基线",
+            tr("正在恢复 Ubuntu 原生桌面基线"),
             _work,
             on_done=_done,
         )
@@ -234,7 +251,7 @@ class SafeModeWindow(Adw.ApplicationWindow):
             self,
             heading=item.confirm_heading,
             body=item.confirm_body,
-            confirm_label="确认熔断扩展",
+            confirm_label=tr("确认熔断扩展"),
             destructive=True,
             on_confirm=self._dispatch_disable_extensions,
         )
@@ -244,12 +261,15 @@ class SafeModeWindow(Adw.ApplicationWindow):
 
         def _done(_ok: bool) -> None:
             self._ctx.show_toast(
-                "已紧急熔断全部 GNOME 用户扩展（可在扩展应用中手动重新开启）",
+                tr(
+                    "已紧急熔断全部 GNOME 用户扩展"
+                    "（可在扩展应用中手动重新开启）"
+                ),
                 timeout=6,
             )
 
         self._ctx.run_task(
-            "正在紧急熔断全部 GNOME 用户扩展",
+            tr("正在紧急熔断全部 GNOME 用户扩展"),
             self._service.disable_all_user_extensions,
             on_done=_done,
         )
@@ -268,11 +288,20 @@ class SafeModeWindow(Adw.ApplicationWindow):
             self.refresh()
             return
         self.refresh()
-        verb = "已开启" if enabled else "已关闭"
-        self._ctx.show_toast(f"{verb}本地脱敏崩溃日志记录")
+        msg = (
+            tr("已开启本地脱敏崩溃日志记录")
+            if enabled
+            else tr("已关闭本地脱敏崩溃日志记录")
+        )
+        self._ctx.show_toast(msg)
 
     def _on_clear_logs_clicked(self, _button: Gtk.Button) -> None:
         """Remove all retained crash log files."""
         removed = self._service.clear_crash_logs()
         self.refresh()
-        self._ctx.show_toast(f"已清空本地脱敏崩溃日志（共清理 {removed} 份）")
+        self._ctx.show_toast(
+            tr(
+                "已清空本地脱敏崩溃日志（共清理 {count} 份）",
+                count=removed,
+            )
+        )

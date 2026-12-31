@@ -20,6 +20,7 @@ class AppSettings:
         catalog_url: Custom remote ``index.json`` HTTPS URL (or ``""``).
         proxy_url: Optional ``http://`` or ``https://`` proxy URL (or ``""``).
         crash_logging_enabled: Whether local sanitized crash logs are saved.
+        ui_language: GUI language preference (``auto``, ``zh_CN``, ``en_US``).
     """
 
     schema_version: int = 1
@@ -27,6 +28,7 @@ class AppSettings:
     catalog_url: str = ""
     proxy_url: str = ""
     crash_logging_enabled: bool = False
+    ui_language: str = "auto"
 
 
 @dataclass(frozen=True, slots=True)

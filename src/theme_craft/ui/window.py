@@ -14,9 +14,17 @@ from theme_craft.core.service import ThemeCraftService  # noqa: E402
 from theme_craft.core.store_api import ThemeStoreProvider  # noqa: E402
 from theme_craft.errors import ThemeCraftError  # noqa: E402
 from theme_craft.models import ImportInspectionReport  # noqa: E402
-from theme_craft.ui.context import UiContext  # noqa: E402
+from theme_craft.ui.context import (  # noqa: E402
+    UiContext,
+    schedule_on_gtk_main,
+)
 from theme_craft.ui.dialogs import (  # noqa: E402
     present_import_preflight_dialog,
+)
+from theme_craft.ui.i18n import (  # noqa: E402
+    DEFAULT_UI_LANGUAGE,
+    set_ui_language,
+    tr,
 )
 from theme_craft.ui.pages.import_security import (  # noqa: E402
     build_import_security_page,
@@ -52,63 +60,99 @@ class MainWindow(Adw.ApplicationWindow):
             service: Facade instance for reading and switching profiles.
             store_provider: Optional store provider override.
         """
+        try:
+            saved_lang = service.get_settings().ui_language
+        except ThemeCraftError:
+            saved_lang = DEFAULT_UI_LANGUAGE
+        set_ui_language(saved_lang)
+
         super().__init__(
             application=application,
-            title="Theme Craft",
+            title=tr("Theme Craft"),
             default_width=880,
             default_height=640,
         )
 
+        self._service = service
+        self._store_provider = store_provider
+        self._rebuilding = False
         self._toast_overlay = Adw.ToastOverlay()
         self._busy_banner = Adw.Banner(revealed=False)
         self._ctx = UiContext(
             service=service,
             parent_widget=self,
             toast_overlay=self._toast_overlay,
+            on_language_changed=self._schedule_language_rebuild,
         )
         self._ctx.runner.subscribe_busy(self._on_busy_changed)
 
+        self._stack = self._build_view_stack()
+        self._switcher = Adw.ViewSwitcher(
+            stack=self._stack,
+            policy=Adw.ViewSwitcherPolicy.WIDE,
+        )
+        header = Adw.HeaderBar(title_widget=self._switcher)
+
+        self._toolbar_view = Adw.ToolbarView()
+        self._toolbar_view.add_top_bar(header)
+        self._toolbar_view.add_top_bar(self._busy_banner)
+        self._toolbar_view.set_content(self._stack)
+
+        self._toast_overlay.set_child(self._toolbar_view)
+        self.set_content(self._toast_overlay)
+
+    def _build_view_stack(self) -> Adw.ViewStack:
+        """Construct a fresh 4-tab ``Adw.ViewStack`` in the active language."""
         stack = Adw.ViewStack()
         stack.add_titled_with_icon(
-            build_my_profiles_page(service, ctx=self._ctx),
+            build_my_profiles_page(self._service, ctx=self._ctx),
             "my-profiles",
-            "我的方案",
+            tr("我的方案"),
             "preferences-desktop-appearance-symbolic",
         )
         stack.add_titled_with_icon(
             build_theme_store_page(
-                store_provider, service=service, ctx=self._ctx
+                self._store_provider, service=self._service, ctx=self._ctx
             ),
             "theme-store",
-            "主题商店",
+            tr("主题商店"),
             "system-software-install-symbolic",
         )
         stack.add_titled_with_icon(
-            build_import_security_page(service, ctx=self._ctx),
+            build_import_security_page(self._service, ctx=self._ctx),
             "import-security",
-            "导入与安全",
+            tr("导入与安全"),
             "security-high-symbolic",
         )
         stack.add_titled_with_icon(
-            build_tweaker_page(service, ctx=self._ctx),
+            build_tweaker_page(self._service, ctx=self._ctx),
             "tweaker",
-            "微调与扩展",
+            tr("微调与扩展"),
             "applications-graphics-symbolic",
         )
+        return stack
 
-        switcher = Adw.ViewSwitcher(
-            stack=stack,
-            policy=Adw.ViewSwitcherPolicy.WIDE,
-        )
-        header = Adw.HeaderBar(title_widget=switcher)
+    def _schedule_language_rebuild(self, _language_setting: str) -> None:
+        """Defer UI rebuild by one main-loop frame to avoid ComboRow crash."""
+        if self._rebuilding:
+            return
+        self._rebuilding = True
+        active_page = self._stack.get_visible_child_name() or "import-security"
+        schedule_on_gtk_main(lambda: self._rebuild_ui_in_place(active_page))
 
-        toolbar_view = Adw.ToolbarView()
-        toolbar_view.add_top_bar(header)
-        toolbar_view.add_top_bar(self._busy_banner)
-        toolbar_view.set_content(stack)
-
-        self._toast_overlay.set_child(toolbar_view)
-        self.set_content(self._toast_overlay)
+    def _rebuild_ui_in_place(self, active_page: str) -> None:
+        """Clean timers, rebuild all four tabs in place, and show toast."""
+        try:
+            self._ctx.reset_page_hooks()
+            self.set_title(tr("Theme Craft"))
+            new_stack = self._build_view_stack()
+            self._stack = new_stack
+            self._switcher.set_stack(new_stack)
+            self._toolbar_view.set_content(new_stack)
+            new_stack.set_visible_child_name(active_page)
+            self._ctx.show_toast(tr("界面语言已切换"))
+        finally:
+            self._rebuilding = False
 
     @property
     def ui_context(self) -> UiContext:
@@ -137,7 +181,7 @@ class MainWindow(Adw.ApplicationWindow):
             present_import_preflight_dialog(self._ctx, report)
 
         self._ctx.run_task(
-            f"正在安全预检「{checked_path.name}」",
+            tr("正在安全预检「{name}」", name=checked_path.name),
             _work,
             on_done=_done,
         )
@@ -145,7 +189,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_busy_changed(self, is_busy: bool, label: str) -> None:
         """Reveal or hide the top progress banner during background tasks."""
         if is_busy:
-            self._busy_banner.set_title(f"{label}，请稍候…")
+            self._busy_banner.set_title(tr("{label}，请稍候…", label=label))
             self._busy_banner.set_revealed(True)
             return
         self._busy_banner.set_revealed(False)

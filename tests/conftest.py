@@ -23,6 +23,13 @@ from theme_craft.models import (
     ThemeProfile,
     WallpaperSettings,
 )
+from theme_craft.ui.i18n import LANG_ZH_CN, set_ui_language
+
+
+@pytest.fixture(autouse=True)
+def pin_default_ui_language() -> None:
+    """Fix GUI language to ``zh_CN`` so tests are locale-deterministic."""
+    set_ui_language(LANG_ZH_CN)
 
 
 @pytest.fixture(autouse=True)
