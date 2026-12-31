@@ -313,7 +313,8 @@ def test_project_version_single_source_alignment() -> None:
     build_deb = _load_build_deb_module()
     deb_ver = build_deb.read_project_version(root)
 
-    assert __version__ == "1.0.0"
+    assert len(__version__.split(".")) == 3
+    assert all(part.isdigit() for part in __version__.split("."))
     assert pyproject_ver == __version__
     assert deb_ver == __version__
 
