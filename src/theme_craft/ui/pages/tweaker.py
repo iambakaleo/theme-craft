@@ -155,6 +155,21 @@ class _TweakerPageController:
             title="智能避让隐藏",
             subtitle="窗口靠近时自动收起 Dock，释放完整工作区高度",
         )
+        self._visual_expander = Adw.ExpanderRow(
+            title="透明度与毛玻璃精细微调（200ms 防抖合并）",
+        )
+        self._visual_expander.set_use_markup(False)
+        self._visual_expander.set_expanded(False)
+        self._dock_feel_expander = Adw.ExpanderRow(
+            title="Ubuntu Dock 痛点手感快捷开关",
+        )
+        self._dock_feel_expander.set_use_markup(False)
+        self._dock_feel_expander.set_expanded(False)
+        self._toggle_tweaks_btn = Gtk.Button(
+            label="展开全部",
+            valign=Gtk.Align.CENTER,
+        )
+        self._toggle_tweaks_btn.add_css_class("flat")
 
         self._reconcile_row = Adw.ActionRow(
             title="Wayland 待生效扩展队列",
@@ -188,8 +203,7 @@ class _TweakerPageController:
             margin_end=12,
         )
         inner.append(self._build_presets_group())
-        inner.append(self._build_visual_sliders_group())
-        inner.append(self._build_dock_feel_group())
+        inner.append(self._build_tweaks_accordion_group())
         inner.append(self._extensions_host)
 
         self._scrolled.set_child(Adw.Clamp(maximum_size=740, child=inner))
@@ -254,16 +268,19 @@ class _TweakerPageController:
         group.add(flow)
         return group
 
-    def _build_visual_sliders_group(self) -> Adw.PreferencesGroup:
-        """Build the 200ms-debounced transparency & blur sliders group."""
+    def _build_tweaks_accordion_group(self) -> Adw.PreferencesGroup:
+        """Build collapsible expanders for sliders and Dock feel switches."""
         group = Adw.PreferencesGroup(
-            title="透明度与毛玻璃精细微调（200ms 防抖合并）",
+            title="精细微调与 Dock 手感",
             description=(
-                "拖动滑块将在 200ms 静默窗口后合并为单次原子批量写入。"
+                "默认收起以兼顾首屏预设与托管扩展管理；"
+                "拖动滑块将在 200ms 静默窗口后原子合并写入。"
             ),
         )
-        group.add(self._mode_combo)
-        group.add(
+        group.set_header_suffix(self._toggle_tweaks_btn)
+
+        self._visual_expander.add_row(self._mode_combo)
+        self._visual_expander.add_row(
             _make_scale_row(
                 "Dock 背景不透明度",
                 "0.00 为全透明，1.00 为完全不透明",
@@ -271,8 +288,8 @@ class _TweakerPageController:
                 digits=2,
             )
         )
-        group.add(self._panel_blur_switch)
-        group.add(
+        self._visual_expander.add_row(self._panel_blur_switch)
+        self._visual_expander.add_row(
             _make_scale_row(
                 "顶栏毛玻璃模糊半径 (Sigma)",
                 "0 为无模糊全透，建议亚克力区间 20–45",
@@ -280,7 +297,7 @@ class _TweakerPageController:
                 digits=0,
             )
         )
-        group.add(
+        self._visual_expander.add_row(
             _make_scale_row(
                 "顶栏毛玻璃亮度",
                 "调节顶栏模糊层透光亮度（0.00–1.00）",
@@ -288,8 +305,8 @@ class _TweakerPageController:
                 digits=2,
             )
         )
-        group.add(self._dock_blur_switch)
-        group.add(
+        self._visual_expander.add_row(self._dock_blur_switch)
+        self._visual_expander.add_row(
             _make_scale_row(
                 "Dock 毛玻璃模糊半径 (Sigma)",
                 "调节 Dock 背板高斯模糊半径（0–100）",
@@ -297,17 +314,13 @@ class _TweakerPageController:
                 digits=0,
             )
         )
-        return group
 
-    def _build_dock_feel_group(self) -> Adw.PreferencesGroup:
-        """Build Ubuntu Dock quick pain-point toggles."""
-        group = Adw.PreferencesGroup(
-            title="Ubuntu Dock 手感与形态快捷开关",
-            description="解决常见桌面操作痛点，仅写白名单 dconf 键。",
-        )
-        group.add(self._click_min_switch)
-        group.add(self._island_switch)
-        group.add(self._autohide_switch)
+        self._dock_feel_expander.add_row(self._click_min_switch)
+        self._dock_feel_expander.add_row(self._island_switch)
+        self._dock_feel_expander.add_row(self._autohide_switch)
+
+        group.add(self._visual_expander)
+        group.add(self._dock_feel_expander)
         return group
 
     def _wire_signals(self) -> None:
@@ -317,6 +330,15 @@ class _TweakerPageController:
         self._discard_btn.connect("clicked", self._on_discard_clicked)
         self._jump_blur_btn.connect("clicked", self._on_install_blur_cta)
         self._reconcile_btn.connect("clicked", self._on_reconcile_clicked)
+        self._toggle_tweaks_btn.connect(
+            "clicked", self._on_toggle_tweaks_clicked
+        )
+        self._visual_expander.connect(
+            "notify::expanded", self._on_expander_toggled
+        )
+        self._dock_feel_expander.connect(
+            "notify::expanded", self._on_expander_toggled
+        )
 
         self._mode_combo.connect("notify::selected", self._on_mode_changed)
         self._opacity_scale.connect(
@@ -443,6 +465,30 @@ class _TweakerPageController:
         self._blur_notice_row.set_visible(has_notice)
         self._blur_notice_row.set_subtitle(ctrl.blur_notice)
         self._jump_blur_btn.set_visible(ctrl.show_install_blur_cta)
+        self._visual_expander.set_subtitle(ctrl.visual_summary)
+        self._dock_feel_expander.set_subtitle(ctrl.dock_summary)
+
+    def _on_toggle_tweaks_clicked(self, _button: Gtk.Button) -> None:
+        """Expand or collapse both fine-tuning expanders in one click."""
+        both_open = (
+            self._visual_expander.get_expanded()
+            and self._dock_feel_expander.get_expanded()
+        )
+        target = not both_open
+        self._visual_expander.set_expanded(target)
+        self._dock_feel_expander.set_expanded(target)
+
+    def _on_expander_toggled(
+        self, _row: Adw.ExpanderRow, _pspec: object
+    ) -> None:
+        """Keep the header toggle button label aligned with expander state."""
+        both_open = (
+            self._visual_expander.get_expanded()
+            and self._dock_feel_expander.get_expanded()
+        )
+        self._toggle_tweaks_btn.set_label(
+            "收起全部" if both_open else "展开全部"
+        )
 
     def _rebuild_extensions_section(self, vm: TweakerPageViewModel) -> None:
         """Rebuild the lower 12-item managed extension lifecycle list."""

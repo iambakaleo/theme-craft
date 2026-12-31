@@ -11,7 +11,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
-from theme_craft.core.constants import LOCKED_PROFILE_IDS  # noqa: E402
+from theme_craft.core.constants import (  # noqa: E402
+    LOCKED_PROFILE_IDS,
+    NATIVE_PROFILE_ID,
+)
 from theme_craft.errors import ThemeCraftError  # noqa: E402
 from theme_craft.models import (  # noqa: E402
     ExtensionDeploymentPlan,
@@ -21,21 +24,27 @@ from theme_craft.models import (  # noqa: E402
     SwitchReport,
     ThemeProfile,
 )
-from theme_craft.ui.context import UiContext  # noqa: E402
+from theme_craft.ui.context import (  # noqa: E402
+    UiContext,
+    schedule_on_gtk_main,
+)
 from theme_craft.ui.countdown import (  # noqa: E402
     DEFAULT_ROLLBACK_SECONDS,
     RollbackCountdownController,
 )
 from theme_craft.ui.presenters import (  # noqa: E402
+    ExtensionInstallConfirmViewModel,
     ImportPreflightViewModel,
     ImportTargetRequest,
     ProfileRowViewModel,
     SaveProfileRequest,
     build_extension_install_confirm_view,
     build_import_preflight_view,
+    build_missing_extensions_prompt_view,
     build_profile_rows,
     default_export_filename,
     format_error_feedback,
+    should_prompt_missing_extensions,
     validate_import_target_form,
     validate_save_profile_form,
 )
@@ -47,7 +56,9 @@ def present_confirm_dialog(
     heading: str,
     body: str,
     confirm_label: str,
+    cancel_label: str = "取消",
     destructive: bool = False,
+    extra_child: Gtk.Widget | None = None,
     on_confirm: Callable[[], None],
 ) -> None:
     """Present a two-button confirmation ``Adw.AlertDialog``.
@@ -57,11 +68,15 @@ def present_confirm_dialog(
         heading: Dialog title.
         body: Supporting warning or explanation text.
         confirm_label: Label for the affirmative button.
+        cancel_label: Label for the cancel/dismiss button.
         destructive: Whether to style the confirm button as destructive.
+        extra_child: Optional custom widget placed below ``heading``/``body``.
         on_confirm: Callback invoked only when the user confirms.
     """
     dialog = Adw.AlertDialog(heading=heading, body=body)
-    dialog.add_response("cancel", "取消")
+    if extra_child is not None:
+        dialog.set_extra_child(extra_child)
+    dialog.add_response("cancel", cancel_label)
     dialog.add_response("confirm", confirm_label)
     appearance = (
         Adw.ResponseAppearance.DESTRUCTIVE
@@ -231,10 +246,13 @@ class _CountdownDialogSession:
         ctx: UiContext,
         profile_id: str,
         total_seconds: int,
+        *,
+        on_keep: Callable[[], None] | None = None,
     ) -> None:
         """Create the dialog and arm the 1-second GLib timer."""
         self._ctx = ctx
         self._profile_id = profile_id
+        self._on_keep_callback = on_keep
         self._timer_id: int = 0
         self.controller = RollbackCountdownController(
             total_seconds=total_seconds,
@@ -306,6 +324,8 @@ class _CountdownDialogSession:
     def _on_keep_confirmed(self) -> None:
         """Notify the user that the newly applied theme was kept."""
         self._ctx.show_toast(f"已保留主题方案「{self._profile_id}」")
+        if self._on_keep_callback is not None:
+            schedule_on_gtk_main(self._on_keep_callback)
 
     def _run_auto_rollback(self) -> None:
         """Schedule ``service.rollback()`` in the background worker."""
@@ -329,6 +349,7 @@ def present_rollback_countdown_dialog(
     profile_id: str,
     *,
     total_seconds: int = DEFAULT_ROLLBACK_SECONDS,
+    on_keep: Callable[[], None] | None = None,
 ) -> RollbackCountdownController:
     """Present the 15-second auto-rollback confirmation dialog.
 
@@ -336,11 +357,15 @@ def present_rollback_countdown_dialog(
         ctx: Shared window UI context.
         profile_id: Identifier of the profile just applied.
         total_seconds: Countdown duration in seconds (defaults to 15).
+        on_keep: Optional main-thread callback invoked after the user
+            explicitly confirms keeping the theme.
 
     Returns:
         Active :class:`RollbackCountdownController` driving the dialog.
     """
-    session = _CountdownDialogSession(ctx, profile_id, total_seconds)
+    session = _CountdownDialogSession(
+        ctx, profile_id, total_seconds, on_keep=on_keep
+    )
     session.present()
     return session.controller
 
@@ -435,12 +460,14 @@ class _ImportPreflightDialogState:
         existing_rows: Sequence[ProfileRowViewModel],
         *,
         cleanup_archive: Callable[[], None] | None = None,
+        on_imported: Callable[[ImportReport], None] | None = None,
     ) -> None:
         """Build the preflight inspection ``Adw.Dialog``."""
         self._ctx = ctx
         self._report = report
         self._existing = tuple(existing_rows)
         self._cleanup_archive = cleanup_archive
+        self._on_imported = on_imported
         self._import_dispatched = False
         self._cleaned_up = False
         self._vm: ImportPreflightViewModel = build_import_preflight_view(
@@ -547,13 +574,19 @@ class _ImportPreflightDialogState:
             err_row.add_css_class("error")
             group.add(err_row)
 
-        for ext_label in self._vm.missing_extensions:
-            ext_row = Adw.ActionRow(
-                title="本机未安装的托管扩展（应用时自动跳过）",
-                subtitle=ext_label,
+        if self._vm.missing_extensions:
+            count = len(self._vm.missing_extensions)
+            expander = Adw.ExpanderRow(
+                title=f"本机未安装的托管扩展（共 {count} 项，应用时自动跳过）",
+                subtitle="导入后可在「我的方案」或「主题商店」一键补齐",
             )
-            ext_row.set_use_markup(False)
-            group.add(ext_row)
+            expander.set_use_markup(False)
+            expander.set_expanded(True)
+            for ext_label in self._vm.missing_extensions:
+                sub_row = Adw.ActionRow(title=ext_label)
+                sub_row.set_use_markup(False)
+                expander.add_row(sub_row)
+            group.add(expander)
 
         for warn in self._vm.warnings:
             warn_row = Adw.ActionRow(title="预检提示", subtitle=warn)
@@ -645,6 +678,8 @@ class _ImportPreflightDialogState:
                 f"{verb}主题方案「{imported.profile.name}」"
                 f"（{imported.profile.profile_id}）"
             )
+            if self._on_imported is not None:
+                self._on_imported(imported)
 
         started = self._ctx.run_task(
             f"正在安全导入主题方案「{request.target_id}」",
@@ -660,6 +695,7 @@ def present_import_preflight_dialog(
     report: ImportInspectionReport,
     *,
     cleanup_archive: Callable[[], None] | None = None,
+    on_imported: Callable[[ImportReport], None] | None = None,
 ) -> None:
     """Present the modal ``.utheme.zip`` preflight inspection dialog.
 
@@ -668,10 +704,16 @@ def present_import_preflight_dialog(
         report: Read-only preflight inspection report.
         cleanup_archive: Optional callback deleting temporary store files once
             import finishes or the dialog is dismissed.
+        on_imported: Optional callback invoked on the main loop once the
+            archive is successfully imported.
     """
     existing_rows = build_profile_rows(ctx.service)
     state = _ImportPreflightDialogState(
-        ctx, report, existing_rows, cleanup_archive=cleanup_archive
+        ctx,
+        report,
+        existing_rows,
+        cleanup_archive=cleanup_archive,
+        on_imported=on_imported,
     )
     state.dialog.present(ctx.parent_widget)
 
@@ -805,10 +847,78 @@ def present_save_tweaks_as_dialog(
     state.dialog.present(ctx.parent_widget)
 
 
+def _make_left_aligned_label(
+    text: str, *, css_classes: Sequence[str] = ()
+) -> Gtk.Label:
+    """Build a strictly left-aligned wrapping ``Gtk.Label``."""
+    label = Gtk.Label(
+        label=text,
+        xalign=0.0,
+        halign=Gtk.Align.FILL,
+        wrap=True,
+    )
+    for css in css_classes:
+        label.add_css_class(css)
+    return label
+
+
+def _build_extension_confirm_extra_child(
+    vm: ExtensionInstallConfirmViewModel,
+) -> Gtk.Box:
+    """Build a top-to-bottom left-aligned widget for extension lists."""
+    root = Gtk.Box(
+        orientation=Gtk.Orientation.VERTICAL,
+        spacing=10,
+        halign=Gtk.Align.FILL,
+        hexpand=True,
+    )
+    root.append(
+        _make_left_aligned_label(
+            "仅从官方 HTTPS 仓库 extensions.gnome.org 下载白名单扩展，"
+            "并在安装前校验路径安全、无符号链接及 metadata.json UUID 一致性。",
+            css_classes=("dim-label",),
+        )
+    )
+    buckets = (
+        ("需下载安装：", vm.to_download),
+        ("已装将启用：", vm.to_enable),
+        ("切换将自动停用：", vm.to_disable),
+        ("待重登生效：", vm.pending_relogin),
+    )
+    for header, items in buckets:
+        if not items:
+            continue
+        section = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=4,
+            halign=Gtk.Align.FILL,
+        )
+        section.append(
+            _make_left_aligned_label(header, css_classes=("heading",))
+        )
+        for item in items:
+            item_lbl = _make_left_aligned_label(f"• {item}")
+            item_lbl.set_margin_start(8)
+            section.append(item_lbl)
+        root.append(section)
+    if vm.relogin_required:
+        root.append(
+            _make_left_aligned_label(
+                "Wayland 会话提示：新下载落盘的扩展在当前 Wayland 会话中"
+                "无法由 GNOME Shell 热加载，下载完成后需注销并重新登录桌面"
+                "方可生效。",
+                css_classes=("dim-label",),
+            )
+        )
+    return root
+
+
 def present_extension_install_confirm_dialog(
     ctx: UiContext,
     plan: ExtensionDeploymentPlan,
     uuids: Sequence[str],
+    *,
+    view_model: ExtensionInstallConfirmViewModel | None = None,
 ) -> None:
     """Present the pre-deployment confirmation dialog before E.G.O. downloads.
 
@@ -816,8 +926,13 @@ def present_extension_install_confirm_dialog(
         ctx: Shared window UI context.
         plan: Read-only 4-bucket extension deployment plan.
         uuids: Whitelisted extension UUIDs to install once confirmed.
+        view_model: Optional pre-built dialog view model override.
     """
-    vm = build_extension_install_confirm_view(plan)
+    vm = (
+        view_model
+        if view_model is not None
+        else build_extension_install_confirm_view(plan)
+    )
     target_uuids = tuple(uuids)
 
     def _dispatch() -> None:
@@ -840,8 +955,43 @@ def present_extension_install_confirm_dialog(
     present_confirm_dialog(
         ctx.parent_widget,
         heading=vm.heading,
-        body=vm.body,
+        body="",
         confirm_label=vm.confirm_label,
+        cancel_label=vm.cancel_label,
         destructive=False,
+        extra_child=_build_extension_confirm_extra_child(vm),
         on_confirm=_dispatch,
+    )
+
+
+def prompt_missing_profile_extensions(
+    ctx: UiContext,
+    profile_id: str,
+    profile_name: str,
+) -> None:
+    """Prompt to download missing managed extensions needed by a profile.
+
+    Skips ``ubuntu-native`` and silently returns when no extension needs to
+    be downloaded (for example when already installed or awaiting re-login).
+
+    Args:
+        ctx: Shared window UI context.
+        profile_id: Profile identifier whose extensions should be inspected.
+        profile_name: Human-readable profile name shown in the dialog heading.
+    """
+    if profile_id == NATIVE_PROFILE_ID:
+        return
+    try:
+        plan = ctx.service.plan_profile_extensions(profile_id)
+    except ThemeCraftError as error:
+        ctx.show_error(error)
+        return
+    if not should_prompt_missing_extensions(plan):
+        return
+    vm = build_missing_extensions_prompt_view(profile_name, plan)
+    present_extension_install_confirm_dialog(
+        ctx,
+        plan,
+        plan.to_download,
+        view_model=vm,
     )
