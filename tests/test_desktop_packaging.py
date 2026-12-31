@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 import json
+import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -13,6 +16,7 @@ from types import ModuleType
 import pytest
 
 from fakes import FakeCommandRunner, FakeSystemAdapter
+from theme_craft import __version__
 from theme_craft.adapters.gnome import GnomeSystemAdapter
 from theme_craft.core.constants import (
     DESKTOP_APP_ID,
@@ -283,3 +287,111 @@ def test_build_deb_stage_only_tree_and_zero_sudo_static_audit(
     staged_desktop = desktop_file.read_text(encoding="utf-8")
     assert "Exec=/usr/bin/theme-craft gui %f" in staged_desktop
     assert "Exec=/usr/bin/theme-craft gui --safe-mode" in staged_desktop
+
+
+def _read_pyproject_version(pyproject_path: Path) -> str:
+    """Read ``[project].version`` from ``pyproject.toml`` on Python 3.10+."""
+    text = pyproject_path.read_text(encoding="utf-8")
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        data = tomllib.loads(text)
+        return str(data["project"]["version"])
+    match = re.search(
+        r'^\[project\]\s.*?^version\s*=\s*"([^"]+)"',
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, "Missing [project].version in pyproject.toml"
+    return match.group(1)
+
+
+def test_project_version_single_source_alignment() -> None:
+    # DP-05: pyproject.toml, theme_craft.__version__, and build_deb align.
+    root = Path(__file__).resolve().parent.parent
+    pyproject_ver = _read_pyproject_version(root / "pyproject.toml")
+    build_deb = _load_build_deb_module()
+    deb_ver = build_deb.read_project_version(root)
+
+    assert __version__ == "1.0.0"
+    assert pyproject_ver == __version__
+    assert deb_ver == __version__
+
+
+def test_build_deb_stage_assets_and_checksum_format(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # DP-06: Staged tree includes catalog/desktop assets & valid SHA256SUMS.
+    build_deb = _load_build_deb_module()
+    stage_dir = tmp_path / "stage"
+    result = build_deb.stage_debian_tree(stage_dir)
+    assert result.version == __version__
+    pkg_root = stage_dir / "usr/lib/python3/dist-packages/theme_craft"
+
+    expected_assets = (
+        pkg_root / "data/catalog/index.json",
+        pkg_root / "data/catalog/macos-glass.utheme.zip",
+        pkg_root / "data/catalog/win11-fluent.utheme.zip",
+        pkg_root / "data/catalog/geek-dark.utheme.zip",
+        pkg_root / "data/desktop" / f"{DESKTOP_APP_ID}.desktop.in",
+        pkg_root / "data/desktop" / f"{DESKTOP_APP_ID}.svg",
+        pkg_root / "data/desktop/theme-craft-mime.xml",
+    )
+    for asset in expected_assets:
+        assert asset.is_file(), f"Missing bundled asset: {asset}"
+        assert (asset.stat().st_mode & 0o777) == 0o644
+
+    for subpkg in ("models", "adapters", "core", "cli", "ui", "data"):
+        assert (pkg_root / subpkg / "__init__.py").is_file()
+
+    # Verify build_deb_package writes valid sha256sum-format .sha256 sidecar.
+    out_dir = tmp_path / "dist"
+    fake_payload = b"mock-deb-archive-payload"
+
+    def _fake_dpkg_run(
+        argv: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        Path(argv[-1]).write_bytes(fake_payload)
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout="", stderr=""
+        )
+
+    monkeypatch.setattr(build_deb.shutil, "which", lambda _name: "/usr/bin/d")
+    monkeypatch.setattr(build_deb.subprocess, "run", _fake_dpkg_run)
+
+    built = build_deb.build_deb_package(out_dir)
+    assert built.deb_path == out_dir / f"theme-craft_{__version__}_all.deb"
+    assert built.checksum_path == Path(f"{built.deb_path}.sha256")
+    assert built.checksum_path.is_file()
+
+    lines = built.checksum_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    expected_digest = hashlib.sha256(fake_payload).hexdigest()
+    assert re.fullmatch(r"[0-9a-f]{64}  \S+", lines[0]) is not None
+    assert lines[0] == f"{expected_digest}  {built.deb_path.name}"
+
+
+def test_release_workflow_static_security_and_gates() -> None:
+    # DP-07: release.yml enforces tag trigger, version check, zero sudo.
+    root = Path(__file__).resolve().parent.parent
+    workflow = root / ".github" / "workflows" / "release.yml"
+    assert workflow.is_file()
+    text = workflow.read_text(encoding="utf-8")
+
+    assert "sudo" not in text.lower()
+    assert "write-all" not in text
+    assert '"v*"' in text or "'v*'" in text
+    assert "workflow_dispatch:" in text
+    assert "contents: read" in text
+    assert "contents: write" in text
+    assert "compileall" in text
+    assert "ruff check" in text
+    assert "ruff format --check" in text
+    assert "pytest" in text
+    assert "pyproject.toml" in text
+    assert "__version__" in text
+    assert "packaging/build_deb.py" in text
+    assert "python -m build" in text
+    assert "SHA256SUMS" in text
+    assert "startsWith(github.ref, 'refs/tags/v')" in text

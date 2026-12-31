@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import math
 import re
@@ -61,6 +62,7 @@ class DebBuildResult:
         stage_dir: Root of the staged Debian filesystem tree.
         deb_path: Built ``.deb`` archive path (``None`` in ``--stage-only``).
         installed_size_kib: Computed ``Installed-Size`` in KiB.
+        checksum_path: Generated ``.sha256`` file path when enabled.
     """
 
     package_name: str
@@ -68,6 +70,7 @@ class DebBuildResult:
     stage_dir: Path
     deb_path: Path | None
     installed_size_kib: int
+    checksum_path: Path | None = None
 
 
 def repo_root() -> Path:
@@ -290,12 +293,40 @@ def stage_debian_tree(
     )
 
 
+def compute_sha256(file_path: Path) -> str:
+    """Return the lowercase SHA-256 hex digest of ``file_path``."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_sha256sums(files: Sequence[Path], output_path: Path) -> Path:
+    """Write ``sha256sum``-compatible checksum lines for ``files``.
+
+    Args:
+        files: Artifact file paths to hash.
+        output_path: Destination checksum file path.
+
+    Returns:
+        Resolved ``output_path``.
+    """
+    lines = [
+        f"{compute_sha256(path)}  {path.name}\n"
+        for path in sorted(files, key=lambda item: item.name)
+    ]
+    _write_file(output_path, "".join(lines))
+    return output_path
+
+
 def build_deb_package(
     output_dir: Path,
     *,
     stage_dir: Path | None = None,
     version: str | None = None,
     stage_only: bool = False,
+    checksums: bool = True,
     root: Path | None = None,
 ) -> DebBuildResult:
     """Stage the Debian directory tree and optionally invoke ``dpkg-deb``.
@@ -306,6 +337,7 @@ def build_deb_package(
         stage_dir: Optional explicit staging directory path.
         version: Optional package version override.
         stage_only: Stop after building the staging tree without ``dpkg-deb``.
+        checksums: Write ``<deb_path>.sha256`` alongside built ``.deb``.
         root: Optional repository root directory override.
 
     Returns:
@@ -356,12 +388,18 @@ def build_deb_package(
         raise RuntimeError(
             f"dpkg-deb 构建失败（退出码 {completed.returncode}）：{detail}"
         )
+    checksum_path = (
+        write_sha256sums([deb_path], Path(f"{deb_path}.sha256"))
+        if checksums
+        else None
+    )
     return DebBuildResult(
         package_name=staged.package_name,
         version=staged.version,
         stage_dir=staged.stage_dir,
         deb_path=deb_path,
         installed_size_kib=staged.installed_size_kib,
+        checksum_path=checksum_path,
     )
 
 
@@ -392,6 +430,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="仅生成 Debian 规范暂存目录树，不调用 dpkg-deb",
     )
     parser.add_argument(
+        "--checksums",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="构建 .deb 时生成对应的 .sha256 校验文件（默认开启）",
+    )
+    parser.add_argument(
         "--format",
         choices=("text", "json"),
         default="text",
@@ -419,6 +463,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stage_dir=stage_override,
             version=args.version,
             stage_only=bool(args.stage_only),
+            checksums=bool(args.checksums),
         )
     except (OSError, RuntimeError, ValueError) as error:
         if args.format == "json":
@@ -435,11 +480,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             "version": result.version,
             "stage_dir": str(result.stage_dir),
             "deb_path": str(result.deb_path) if result.deb_path else None,
+            "checksum_path": (
+                str(result.checksum_path) if result.checksum_path else None
+            ),
             "installed_size_kib": result.installed_size_kib,
         }
         print(json.dumps(payload, ensure_ascii=False), file=sys.stdout)
     elif result.deb_path is not None:
         print(f"已构建 Debian 软件包：{result.deb_path}", file=sys.stdout)
+        if result.checksum_path is not None:
+            print(
+                f"已生成 SHA-256 校验：{result.checksum_path}",
+                file=sys.stdout,
+            )
     else:
         print(
             f"已生成 Debian 暂存目录树：{result.stage_dir}",
