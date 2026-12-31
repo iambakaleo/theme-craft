@@ -37,8 +37,11 @@ from typing import IO
 
 from theme_craft import __version__
 from theme_craft.adapters.base import SystemAdapter
+from theme_craft.adapters.gnome import GnomeSystemAdapter
 from theme_craft.core.backup import enabled_managed_extensions
 from theme_craft.core.constants import (
+    ALLOW_ISOLATED_EXTENSIONS_ENV_VAR,
+    APP_DIR_NAME,
     EXTENSION_SETTING_KEYS,
     EXTENSION_SLOTS_BY_UUID,
     EXTENSIONS_ORG_BASE_URL,
@@ -569,6 +572,8 @@ class ExtensionsManager:
             Structured :class:`ExtensionInstallReport`.
         """
         unique = _validate_requested_uuids(uuids)
+        if not dry_run:
+            self._ensure_xdg_consistency_for_mutation()
         shell_version = self._adapter.get_shell_version()
         installed = self._adapter.list_installed_extensions()
         enabled = enabled_managed_extensions(self._adapter)
@@ -768,6 +773,23 @@ class ExtensionsManager:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _ensure_xdg_consistency_for_mutation(self) -> None:
+        """Prevent real gnome-extensions writes under split XDG sandboxes."""
+        if not isinstance(self._adapter, GnomeSystemAdapter):
+            return
+        if os.environ.get(ALLOW_ISOLATED_EXTENSIONS_ENV_VAR) == "1":
+            return
+        issues = _collect_xdg_mismatch_reasons(self._paths)
+        if issues:
+            joined = "；".join(issues)
+            raise ValidationError(
+                "检测到隔离/沙箱 XDG 环境，已阻止真实扩展安装或卸载"
+                f"（{joined}）。这会导致扩展写入 GNOME Shell 无法识别的目录"
+                "（如 /tmp 沙箱或 ~/snap/），或与 managed_installs.json "
+                "状态账本脱节。请在真实桌面会话环境重试，或设置 "
+                f"{ALLOW_ISOLATED_EXTENSIONS_ENV_VAR}=1 显式放行。"
+            )
 
     def _safe_query_extensions(
         self, warnings: list[str]
@@ -1117,6 +1139,7 @@ class ExtensionsManager:
                     "将卸载扩展并重置托管白名单配置"
                 ),
             )
+        self._ensure_xdg_consistency_for_mutation()
         if was_active:
             with contextlib.suppress(AdapterError, RuntimeError, OSError):
                 self._adapter.disable_extension(uuid)
@@ -1240,6 +1263,33 @@ def _parse_ledger_mapping(raw: Mapping[str, object]) -> ExtensionInstallLedger:
         installed_by_tool=tuple(records_by_tool_order(records_map)),
         pending_enable=tuple(pending),
     )
+
+
+def _collect_xdg_mismatch_reasons(paths: AppPaths) -> list[str]:
+    """Return human-readable reasons if XDG data/state dirs are isolated."""
+    home = Path.home()
+    expected_data = (home / ".local" / "share").resolve()
+    expected_state = (home / ".local" / "state" / APP_DIR_NAME).resolve()
+    issues: list[str] = []
+
+    raw_xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if raw_xdg_data:
+        env_data = Path(raw_xdg_data).expanduser()
+        if not env_data.is_absolute() or env_data.resolve() != expected_data:
+            issues.append(
+                f"XDG_DATA_HOME={raw_xdg_data!r} 偏离真实目录 {expected_data}"
+            )
+    elif paths.xdg_data_home.expanduser().resolve() != expected_data:
+        issues.append(
+            f"应用数据目录 {paths.xdg_data_home} 偏离真实目录 {expected_data}"
+        )
+
+    actual_state = paths.state_dir.expanduser().resolve()
+    if actual_state != expected_state:
+        issues.append(
+            f"state_dir={actual_state} 偏离真实目录 {expected_state}"
+        )
+    return issues
 
 
 def records_by_tool_order(

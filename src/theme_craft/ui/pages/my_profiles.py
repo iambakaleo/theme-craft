@@ -25,6 +25,7 @@ from theme_craft.ui.dialogs import (  # noqa: E402
     present_confirm_dialog,
     present_rollback_countdown_dialog,
     present_save_profile_dialog,
+    prompt_missing_profile_extensions,
 )
 from theme_craft.ui.presenters import (  # noqa: E402
     ProfileRowViewModel,
@@ -204,6 +205,23 @@ class _MyProfilesPageController:
             label.add_css_class(_badge_css_class(badge))
             row.add_suffix(label)
 
+        if row_vm.missing_extensions:
+            repair_btn = Gtk.Button(
+                label="补齐扩展",
+                valign=Gtk.Align.CENTER,
+            )
+            repair_btn.add_css_class("suggested-action")
+            repair_btn.set_tooltip_text(
+                f"本机缺少 {len(row_vm.missing_extensions)} 项配套扩展，"
+                "点击一键下载安装"
+            )
+            repair_btn.connect(
+                "clicked",
+                lambda _b, vm=row_vm: self._on_repair_extensions_clicked(vm),
+            )
+            self._row_buttons.append((repair_btn, True))
+            row.add_suffix(repair_btn)
+
         apply_btn = Gtk.Button(label="应用", valign=Gtk.Align.CENTER)
         if not row_vm.is_active and row_vm.can_apply:
             apply_btn.add_css_class("suggested-action")
@@ -234,6 +252,14 @@ class _MyProfilesPageController:
         row.add_suffix(delete_btn)
         return row
 
+    def _on_repair_extensions_clicked(
+        self, row_vm: ProfileRowViewModel
+    ) -> None:
+        """Open missing-extension install prompt directly for ``row_vm``."""
+        prompt_missing_profile_extensions(
+            self._ctx, row_vm.profile_id, row_vm.title
+        )
+
     def _on_apply_clicked(self, row_vm: ProfileRowViewModel) -> None:
         """Validate component options and switch to ``row_vm.profile_id``."""
         try:
@@ -246,16 +272,28 @@ class _MyProfilesPageController:
             return self._ctx.service.apply_profile(row_vm.profile_id, options)
 
         def _done(report: SwitchReport) -> None:
+            def _check_missing() -> None:
+                prompt_missing_profile_extensions(
+                    self._ctx,
+                    row_vm.profile_id,
+                    row_vm.title,
+                )
+
             if should_prompt_rollback(
                 row_vm.profile_id,
                 protection_enabled=self._ctx.auto_rollback_enabled,
             ):
-                present_rollback_countdown_dialog(self._ctx, row_vm.profile_id)
+                present_rollback_countdown_dialog(
+                    self._ctx,
+                    row_vm.profile_id,
+                    on_keep=_check_missing,
+                )
                 return
             self._ctx.show_toast(
                 f"已应用方案「{row_vm.title}」"
                 f"（共执行 {report.executed_actions} 步）"
             )
+            _check_missing()
 
         self._ctx.run_task(
             f"正在应用方案「{row_vm.title}」",
@@ -375,4 +413,6 @@ def _badge_css_class(badge: str) -> str:
         return "accent"
     if badge == "损坏":
         return "error"
+    if badge.startswith("缺 "):
+        return "warning"
     return "dim-label"

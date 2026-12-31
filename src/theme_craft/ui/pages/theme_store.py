@@ -14,6 +14,7 @@ from theme_craft.core.store_api import (  # noqa: E402
     ThemeStoreProvider,
 )
 from theme_craft.models import (  # noqa: E402
+    ImportReport,
     PreparedStoreInstall,
     StoreSource,
 )
@@ -21,7 +22,10 @@ from theme_craft.ui.context import (  # noqa: E402
     UiContext,
     schedule_on_gtk_main,
 )
-from theme_craft.ui.dialogs import present_import_preflight_dialog  # noqa: E402
+from theme_craft.ui.dialogs import (  # noqa: E402
+    present_import_preflight_dialog,
+    prompt_missing_profile_extensions,
+)
 from theme_craft.ui.presenters import (  # noqa: E402
     StoreCardViewModel,
     StoreDownloadProgressViewModel,
@@ -225,6 +229,7 @@ class _ThemeStorePageController:
             query=self._search_entry.get_text(),
             tag=self._selected_tag(),
             installed_profiles=installed,
+            service=self._service,
         )
         self._render_view(view)
 
@@ -292,6 +297,23 @@ class _ThemeStorePageController:
             badge_lbl.add_css_class("accent")
             top_row.append(badge_lbl)
 
+        if card.is_installed and card.missing_extensions:
+            repair_btn = Gtk.Button(
+                label="补齐扩展",
+                valign=Gtk.Align.CENTER,
+            )
+            repair_btn.add_css_class("suggested-action")
+            repair_btn.set_tooltip_text(
+                f"缺少 {len(card.missing_extensions)} 项配套扩展，"
+                "点击一键下载安装（无需覆盖重导方案）"
+            )
+            repair_btn.connect(
+                "clicked",
+                lambda _b, vm=card: self._on_repair_extensions_clicked(vm),
+            )
+            self._install_buttons.append(repair_btn)
+            top_row.append(repair_btn)
+
         install_btn = Gtk.Button(
             label=card.action_label,
             valign=Gtk.Align.CENTER,
@@ -347,6 +369,12 @@ class _ThemeStorePageController:
         else:
             self._progress_bar.set_fraction(vm.fraction)
 
+    def _on_repair_extensions_clicked(self, card: StoreCardViewModel) -> None:
+        """Open missing-extension install prompt directly for ``card``."""
+        if self._ctx is None:
+            return
+        prompt_missing_profile_extensions(self._ctx, card.item_id, card.title)
+
     def _on_install_clicked(self, card: StoreCardViewModel) -> None:
         """Download & SHA-256-verify in worker thread, then open preflight."""
         if self._ctx is None:
@@ -367,6 +395,13 @@ class _ThemeStorePageController:
                 on_progress=_on_progress,
             )
 
+        def _on_imported(imported: ImportReport) -> None:
+            prompt_missing_profile_extensions(
+                ctx,
+                imported.profile.profile_id,
+                imported.profile.name,
+            )
+
         def _done(prepared: PreparedStoreInstall) -> None:
             self._progress_box.set_visible(False)
             present_import_preflight_dialog(
@@ -375,6 +410,7 @@ class _ThemeStorePageController:
                 cleanup_archive=lambda: ctx.service.cleanup_prepared_install(
                     prepared
                 ),
+                on_imported=_on_imported,
             )
 
         started = ctx.run_task(

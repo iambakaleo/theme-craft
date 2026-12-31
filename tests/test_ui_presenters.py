@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -48,6 +49,7 @@ from theme_craft.errors import (
 from theme_craft.models import (
     ALL_COMPONENTS,
     DockTransparencyMode,
+    ExtensionDeploymentPlan,
     ExtensionOwnership,
     ImportInspectionReport,
     StoreSource,
@@ -66,6 +68,7 @@ from theme_craft.ui.presenters import (
     build_floating_island_patch,
     build_import_preflight_view,
     build_import_security_view,
+    build_missing_extensions_prompt_view,
     build_my_profiles_view,
     build_profile_rows,
     build_safe_mode_view,
@@ -84,7 +87,10 @@ from theme_craft.ui.presenters import (
     list_tweak_preset_choices,
     prepare_delete_profile,
     resolve_gui_launch_options,
+    should_prompt_missing_extensions,
+    summarize_dock_feel,
     summarize_selected_components,
+    summarize_visual_controls,
     transparency_mode_from_index,
     validate_gui_archive_argument,
     validate_import_target_form,
@@ -760,3 +766,179 @@ def test_tweaker_page_and_extension_dialog_presenters(
     tool_row = dataclasses.replace(dock_row, ownership=ExtensionOwnership.TOOL)
     tool_clean = build_extension_clean_confirm_view(tool_row)
     assert tool_clean.destructive is True
+
+
+def test_should_prompt_missing_extensions_three_states(
+    fake_adapter: FakeSystemAdapter,
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+) -> None:
+    missing_uuid = "blur-my-shell@aunetx"
+    installed_uuid = "arcmenu@arcmenu.com"
+    pending_uuid = "rounded-window-corners@fxgn"
+
+    fake_adapter.installed_extensions.discard(missing_uuid)
+    fake_adapter.enabled_extensions.discard(missing_uuid)
+    fake_adapter.installed_extensions.add(installed_uuid)
+    fake_adapter.enabled_extensions.discard(installed_uuid)
+    fake_adapter.installed_extensions.discard(pending_uuid)
+    fake_adapter.enabled_extensions.discard(pending_uuid)
+
+    store = ProfileStore(app_paths)
+    store.create(
+        make_sample_profile(
+            "needs-ext",
+            name="Needs Ext",
+            extensions=(missing_uuid, installed_uuid),
+        )
+    )
+    store.create(
+        make_sample_profile(
+            "all-ready",
+            name="All Ready",
+            extensions=(installed_uuid,),
+        )
+    )
+    store.create(
+        make_sample_profile(
+            "pending-only",
+            name="Pending Only",
+            extensions=(pending_uuid,),
+        )
+    )
+
+    # 1) Missing extension requiring download -> True.
+    missing_plan = service.plan_profile_extensions("needs-ext")
+    assert missing_plan.to_download == (missing_uuid,)
+    assert should_prompt_missing_extensions(missing_plan) is True
+
+    # 2) All required extensions already installed -> False.
+    ready_plan = service.plan_profile_extensions("all-ready")
+    assert ready_plan.to_download == ()
+    assert ready_plan.to_enable == (installed_uuid,)
+    assert should_prompt_missing_extensions(ready_plan) is False
+
+    # 3) Extension only in pending_enable queue (already downloaded) -> False.
+    app_paths.managed_installs_file.parent.mkdir(parents=True, exist_ok=True)
+    app_paths.managed_installs_file.write_text(
+        json.dumps(
+            {
+                "installed_by_tool": [],
+                "pending_enable": [pending_uuid],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pending_plan = service.plan_profile_extensions("pending-only")
+    assert pending_plan.to_download == ()
+    assert pending_plan.pending_relogin == (pending_uuid,)
+    assert pending_plan.relogin_required is True
+    assert should_prompt_missing_extensions(pending_plan) is False
+
+
+def test_build_missing_extensions_prompt_view_copy_and_buckets() -> None:
+    plan = ExtensionDeploymentPlan(
+        target_label="macos-glass",
+        to_download=(
+            "blur-my-shell@aunetx",
+            "just-perfection-desktop@just-perfection",
+        ),
+        to_enable=("dash-to-dock@micxgx.gmail.com",),
+        to_disable=("ubuntu-dock@ubuntu.com",),
+        pending_relogin=("arcmenu@arcmenu.com",),
+        already_enabled=(),
+        relogin_required=True,
+    )
+    vm = build_missing_extensions_prompt_view("macOS 玻璃风", plan)
+
+    assert vm.heading == "方案「macOS 玻璃风」缺少 2 项配套扩展"
+    assert vm.confirm_label == "立即下载安装"
+    assert vm.cancel_label == "暂不安装"
+    assert vm.relogin_required is True
+    assert len(vm.to_download) == 2
+    assert len(vm.to_enable) == 1
+    assert len(vm.to_disable) == 1
+    assert len(vm.pending_relogin) == 1
+    assert "extensions.gnome.org" in vm.body
+    assert "需下载安装" in vm.body
+    assert "已装将启用" in vm.body
+    assert "切换将自动停用" in vm.body
+    assert "待重登生效" in vm.body
+    assert "Wayland" in vm.body
+    assert "注销并重新登录" in vm.body
+
+
+def test_profile_and_store_rows_report_missing_extensions(
+    fake_adapter: FakeSystemAdapter,
+    app_paths: AppPaths,
+    service: ThemeCraftService,
+) -> None:
+    missing_uuid = "rounded-window-corners@fxgn"
+    fake_adapter.installed_extensions.discard(missing_uuid)
+    fake_adapter.enabled_extensions.discard(missing_uuid)
+
+    service.backup_native()
+    service.install_store_theme("macos-glass")
+    ProfileStore(app_paths).create(
+        make_sample_profile(
+            "complete-ext",
+            name="Complete Ext",
+            extensions=("ubuntu-dock@ubuntu.com",),
+        )
+    )
+
+    rows = {row.profile_id: row for row in build_profile_rows(service)}
+    assert rows[NATIVE_PROFILE_ID].missing_extensions == ()
+    assert rows["complete-ext"].missing_extensions == ()
+    assert rows["macos-glass"].missing_extensions == (missing_uuid,)
+    assert "缺 1 项扩展" in rows["macos-glass"].badges
+
+    store_view = build_store_view(service)
+    cards = {card.item_id: card for card in store_view.cards}
+    assert cards["macos-glass"].is_installed is True
+    assert cards["macos-glass"].missing_extensions == (missing_uuid,)
+    assert cards["win11-fluent"].is_installed is False
+    assert cards["win11-fluent"].missing_extensions == ()
+
+
+def test_tweaker_controls_summaries_for_collapsed_expanders(
+    fake_adapter: FakeSystemAdapter,
+    service: ThemeCraftService,
+) -> None:
+    del fake_adapter
+    service.backup_native()
+    service.apply_profile("ubuntu-native")
+    service.apply_tweaks(
+        {
+            "dock.transparency-mode": DockTransparencyMode.FIXED.value,
+            "dock.background-opacity": 0.35,
+            "blur.panel-blur": True,
+            "blur.panel-sigma": 32,
+            "blur.dock-blur": False,
+            "dock.click-action": "minimize-or-previews",
+        }
+    )
+
+    vm = build_tweaker_page_view(service)
+    assert vm.controls.visual_summary == "固定透明 35% · 顶栏模糊 32"
+    assert vm.controls.dock_summary == "已开启：点击最小化"
+
+    assert (
+        summarize_visual_controls(
+            transparency_mode=DockTransparencyMode.DEFAULT,
+            background_opacity=0.8,
+            panel_blur=False,
+            panel_sigma=0,
+            dock_blur=True,
+            dock_sigma=24,
+        )
+        == "原生默认透明 · 顶栏未模糊 · Dock 模糊 24"
+    )
+    assert (
+        summarize_dock_feel(
+            click_minimize=False,
+            floating_island=False,
+            smart_autohide=False,
+        )
+        == "全部为默认行为（点击展开快捷开关）"
+    )

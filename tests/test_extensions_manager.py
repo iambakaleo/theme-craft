@@ -20,8 +20,10 @@ from pathlib import Path
 import pytest
 
 from conftest import make_sample_profile
-from fakes import DAILY_DING_EXT, FakeSystemAdapter
+from fakes import DAILY_DING_EXT, FakeCommandRunner, FakeSystemAdapter
+from theme_craft.adapters.gnome import GnomeSystemAdapter
 from theme_craft.core.constants import (
+    ALLOW_ISOLATED_EXTENSIONS_ENV_VAR,
     BLUR_MY_SHELL_UUID,
     DASH_TO_DOCK_UUID,
     DASH_TO_PANEL_UUID,
@@ -43,10 +45,13 @@ from theme_craft.errors import (
     PackageError,
     SafetyViolationError,
     UnsafePackageError,
+    ValidationError,
 )
 from theme_craft.models import (
     ExtensionCleanMode,
+    ExtensionInstallLedger,
     ExtensionOwnership,
+    ManagedInstallRecord,
 )
 
 ARCMENU_UUID = "arcmenu@arcmenu.com"
@@ -433,4 +438,177 @@ def test_wayland_cold_load_pending_queue_reconcile_and_ownership_clean(
     assert UBUNTU_DOCK_UUID not in fake_adapter.enabled_extensions
     assert "dock.background-opacity" in clean_sys.reset_keys
     assert fake_adapter.settings["dock.background-opacity"] is None
+    gc.collect()
+
+
+def _make_gnome_mock_runner(
+    installed: set[str],
+    *,
+    shell_version: str = "50.1",
+) -> FakeCommandRunner:
+    """Create a mock CommandRunner backing GnomeSystemAdapter."""
+    runner = FakeCommandRunner()
+    runner.set_response(
+        ["gnome-shell", "--version"],
+        stdout=f"GNOME Shell {shell_version}\n",
+    )
+    runner.set_response(
+        ["gnome-extensions", "list"],
+        stdout="\n".join(sorted(installed)),
+    )
+    runner.set_response(
+        ["gnome-extensions", "list", "--enabled"],
+        stdout="",
+    )
+    return runner
+
+
+def test_xdg_guardrail_blocks_isolated_gnome_install_and_uninstall(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Real GnomeSystemAdapter under /tmp or ~/snap/ XDG or mismatched state_dir
+    # must fail fast with ValidationError before running gnome-extensions.
+    home_dir = tmp_path / "user-home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.delenv(ALLOW_ISOLATED_EXTENSIONS_ENV_VAR, raising=False)
+
+    runner = _make_gnome_mock_runner(set())
+    adapter = GnomeSystemAdapter(runner)
+
+    # 1. XDG_DATA_HOME=/tmp sandbox blocks real install, allows dry_run.
+    sandbox_paths = AppPaths.under_root(tmp_path / "sandbox")
+    monkeypatch.setenv("XDG_DATA_HOME", str(sandbox_paths.xdg_data_home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(sandbox_paths.state_dir.parent))
+    mgr = ExtensionsManager(
+        paths=sandbox_paths,
+        adapter=adapter,
+        profiles=ProfileStore(sandbox_paths),
+    )
+    dry_report = mgr.install_extensions([ARCMENU_UUID], dry_run=True)
+    assert dry_report.dry_run is True
+
+    runner.calls.clear()
+    with pytest.raises(ValidationError, match="偏离真实目录"):
+        mgr.install_extensions([ARCMENU_UUID])
+    assert runner.calls == []
+
+    # 2. Snap-style XDG_DATA_HOME (~/snap/...) blocked even with real state.
+    real_paths = AppPaths.from_environment({"HOME": str(home_dir)})
+    monkeypatch.setenv(
+        "XDG_DATA_HOME",
+        str(home_dir / "snap" / "code" / "current" / ".local" / "share"),
+    )
+    snap_mgr = ExtensionsManager(
+        paths=real_paths,
+        adapter=adapter,
+        profiles=ProfileStore(real_paths),
+    )
+    with pytest.raises(ValidationError, match="XDG_DATA_HOME"):
+        snap_mgr.install_extensions([ARCMENU_UUID])
+    assert runner.calls == []
+
+    # 3. Real XDG_DATA_HOME with isolated state_dir blocks install & clean.
+    monkeypatch.setenv("XDG_DATA_HOME", str(home_dir / ".local" / "share"))
+    split_paths = AppPaths(
+        data_dir=home_dir / ".local" / "share" / "theme-craft",
+        state_dir=tmp_path / "isolated-state" / "theme-craft",
+        gtk4_config_dir=home_dir / ".config" / "gtk-4.0",
+    )
+    split_mgr = ExtensionsManager(
+        paths=split_paths,
+        adapter=adapter,
+        profiles=ProfileStore(split_paths),
+    )
+    with pytest.raises(ValidationError, match="state_dir"):
+        split_mgr.install_extensions([ARCMENU_UUID])
+
+    split_mgr.save_ledger(
+        ExtensionInstallLedger(
+            installed_by_tool=(
+                ManagedInstallRecord(
+                    uuid=ARCMENU_UUID, installed_at="2026-12-31T00:00:00Z"
+                ),
+            ),
+            pending_enable=(),
+        )
+    )
+    dry_clean = split_mgr.clean_extension(ARCMENU_UUID, dry_run=True)
+    assert dry_clean.dry_run is True
+    runner.calls.clear()
+    with pytest.raises(ValidationError, match="state_dir"):
+        split_mgr.clean_extension(ARCMENU_UUID)
+    assert not any(
+        c[:2] == ("gnome-extensions", "uninstall") for c in runner.calls
+    )
+
+
+def test_xdg_guardrail_allows_aligned_env_and_explicit_bypass(
+    tmp_path: Path,
+    local_ego_server: _LocalEgoServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home_dir = tmp_path / "user-home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home_dir))
+
+    info_path = "/extension-info/?uuid=arcmenu%40arcmenu.com&shell_version=50"
+    dl_path = "/download-extension/arcmenu.zip?version_tag=62"
+    local_ego_server.routes[info_path] = _EgoRoute(
+        body=json.dumps(
+            {
+                "uuid": ARCMENU_UUID,
+                "version_tag": 62,
+                "download_url": dl_path,
+            }
+        ).encode("utf-8")
+    )
+    local_ego_server.routes[dl_path] = _EgoRoute(
+        body=_make_extension_zip_bytes(ARCMENU_UUID)
+    )
+
+    # 1. Explicit bypass THEME_CRAFT_ALLOW_ISOLATED_EXTENSIONS=1 in sandbox.
+    sandbox_paths = AppPaths.under_root(tmp_path / "sandbox")
+    monkeypatch.setenv("XDG_DATA_HOME", str(sandbox_paths.xdg_data_home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(sandbox_paths.state_dir.parent))
+    monkeypatch.setenv(ALLOW_ISOLATED_EXTENSIONS_ENV_VAR, "1")
+
+    runner = _make_gnome_mock_runner(set())
+    adapter = GnomeSystemAdapter(runner)
+    sandbox_mgr = ExtensionsManager(
+        paths=sandbox_paths,
+        adapter=adapter,
+        profiles=ProfileStore(sandbox_paths),
+        opener=local_ego_server.opener,
+    )
+    report = sandbox_mgr.install_extensions([ARCMENU_UUID])
+    assert report.items[0].pending_relogin is True
+    assert any(
+        c[:3] == ("gnome-extensions", "install", "--force")
+        for c in runner.calls
+    )
+    clean_report = sandbox_mgr.clean_extension(ARCMENU_UUID)
+    assert clean_report.uninstalled is True
+    assert ("gnome-extensions", "uninstall", ARCMENU_UUID) in runner.calls
+
+    # 2. Aligned real ~/.local/share and ~/.local/state/theme-craft succeeds
+    # without the bypass env var.
+    monkeypatch.delenv(ALLOW_ISOLATED_EXTENSIONS_ENV_VAR, raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    real_paths = AppPaths.from_environment({"HOME": str(home_dir)})
+    real_runner = _make_gnome_mock_runner(set())
+    real_mgr = ExtensionsManager(
+        paths=real_paths,
+        adapter=GnomeSystemAdapter(real_runner),
+        profiles=ProfileStore(real_paths),
+        opener=local_ego_server.opener,
+    )
+    real_report = real_mgr.install_extensions([ARCMENU_UUID])
+    assert real_report.items[0].pending_relogin is True
+    assert any(
+        c[:3] == ("gnome-extensions", "install", "--force")
+        for c in real_runner.calls
+    )
     gc.collect()

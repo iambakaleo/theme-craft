@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -112,6 +112,7 @@ class ProfileRowViewModel:
     can_apply: bool = True
     can_export: bool = True
     can_delete: bool = True
+    missing_extensions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +176,7 @@ class StoreCardViewModel:
     is_active: bool
     badges: tuple[str, ...]
     action_label: str = "下载并安装"
+    missing_extensions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -985,6 +987,21 @@ def format_error_feedback(error: BaseException) -> ErrorFeedback:
     )
 
 
+def _resolve_profile_missing_extensions(
+    service: ThemeCraftService | None,
+    profile_id: str,
+    *,
+    is_valid: bool,
+) -> tuple[str, ...]:
+    """Return missing downloadable extension UUIDs for ``profile_id``."""
+    if service is None or not is_valid or profile_id in LOCKED_PROFILE_IDS:
+        return ()
+    try:
+        return service.plan_profile_extensions(profile_id).to_download
+    except ThemeCraftError:
+        return ()
+
+
 def build_profile_rows(
     service: ThemeCraftService,
 ) -> tuple[ProfileRowViewModel, ...]:
@@ -997,11 +1014,23 @@ def build_profile_rows(
         Immutable tuple of row view models (``ubuntu-native`` first).
     """
     return tuple(
-        _to_profile_row(summary) for summary in service.list_profiles()
+        _to_profile_row(
+            summary,
+            missing_extensions=_resolve_profile_missing_extensions(
+                service,
+                summary.profile_id,
+                is_valid=summary.is_valid,
+            ),
+        )
+        for summary in service.list_profiles()
     )
 
 
-def _to_profile_row(summary: ProfileSummary) -> ProfileRowViewModel:
+def _to_profile_row(
+    summary: ProfileSummary,
+    *,
+    missing_extensions: tuple[str, ...] = (),
+) -> ProfileRowViewModel:
     """Convert one :class:`ProfileSummary` into a row view model."""
     is_locked = summary.locked or summary.profile_id in LOCKED_PROFILE_IDS
     badges: list[str] = []
@@ -1011,6 +1040,8 @@ def _to_profile_row(summary: ProfileSummary) -> ProfileRowViewModel:
         badges.append("锁定")
     if not summary.is_valid:
         badges.append("损坏")
+    if missing_extensions:
+        badges.append(f"缺 {len(missing_extensions)} 项扩展")
     subtitle = f"ID: {summary.profile_id}"
     if summary.problem:
         subtitle = f"{subtitle} · 问题：{summary.problem}"
@@ -1026,6 +1057,7 @@ def _to_profile_row(summary: ProfileSummary) -> ProfileRowViewModel:
         can_apply=summary.is_valid,
         can_export=summary.is_valid,
         can_delete=not is_locked,
+        missing_extensions=missing_extensions,
     )
 
 
@@ -1143,6 +1175,7 @@ def _to_store_card(
     *,
     installed_ids: set[str],
     active_id: str | None,
+    missing_extensions: tuple[str, ...] = (),
 ) -> StoreCardViewModel:
     """Convert one :class:`StoreItem` into a :class:`StoreCardViewModel`."""
     is_installed = item.item_id in installed_ids
@@ -1172,6 +1205,7 @@ def _to_store_card(
         is_installed=is_installed,
         is_active=is_active,
         badges=tuple(badges),
+        missing_extensions=missing_extensions,
     )
 
 
@@ -1203,6 +1237,7 @@ def build_store_view(
     query: str = "",
     tag: str | None = None,
     installed_profiles: Sequence[ProfileSummary] | None = None,
+    service: ThemeCraftService | None = None,
 ) -> StorePageViewModel:
     """Build the view model for the 'Theme Store' tab.
 
@@ -1212,12 +1247,20 @@ def build_store_view(
         query: Optional keyword search query.
         tag: Optional style tag filter.
         installed_profiles: Optional installed profile summaries override.
+        service: Optional :class:`ThemeCraftService` used to inspect missing
+            extensions for already-installed store cards when ``provider`` is
+            an injected :class:`ThemeStoreProvider`.
 
     Returns:
         Complete :class:`StorePageViewModel`.
     """
     store, status_summary, profiles = _resolve_store_target(
         provider, installed_profiles
+    )
+    ext_service = (
+        service
+        if service is not None
+        else (provider if isinstance(provider, ThemeCraftService) else None)
     )
     clean_query = query.strip()
     clean_tag = (tag or "").strip()
@@ -1261,10 +1304,24 @@ def build_store_view(
     filtered = filter_store_catalog(
         all_items, query=clean_query, tag=clean_tag or None
     )
-    installed_ids = {row.profile_id for row in profiles}
+    installed_by_id = {row.profile_id: row for row in profiles}
+    installed_ids = set(installed_by_id)
     active_id = next((r.profile_id for r in profiles if r.is_active), None)
     cards = tuple(
-        _to_store_card(item, installed_ids=installed_ids, active_id=active_id)
+        _to_store_card(
+            item,
+            installed_ids=installed_ids,
+            active_id=active_id,
+            missing_extensions=(
+                _resolve_profile_missing_extensions(
+                    ext_service,
+                    item.item_id,
+                    is_valid=installed_by_id[item.item_id].is_valid,
+                )
+                if item.item_id in installed_by_id
+                else ()
+            ),
+        )
         for item in filtered
     )
     empty = EmptyStateViewModel(
@@ -2108,6 +2165,8 @@ class VisualControlsViewModel:
     blur_pending: bool
     show_install_blur_cta: bool
     blur_notice: str
+    visual_summary: str = ""
+    dock_summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2144,6 +2203,7 @@ class ExtensionInstallConfirmViewModel:
     to_disable: tuple[str, ...]
     pending_relogin: tuple[str, ...]
     relogin_required: bool
+    cancel_label: str = "取消"
 
 
 @dataclass(frozen=True, slots=True)
@@ -2330,6 +2390,19 @@ def _extract_controls_view(
         and vals.get("dock.autohide") is True
     )
     show_cta, notice = _build_blur_notice(tweak_state)
+    visual_summary = summarize_visual_controls(
+        transparency_mode=mode,
+        background_opacity=opacity,
+        panel_blur=p_blur,
+        panel_sigma=p_sigma,
+        dock_blur=d_blur,
+        dock_sigma=d_sigma,
+    )
+    dock_summary = summarize_dock_feel(
+        click_minimize=click_min,
+        floating_island=island,
+        smart_autohide=smart_hide,
+    )
     return VisualControlsViewModel(
         transparency_mode=mode,
         transparency_index=combo_idx,
@@ -2347,7 +2420,52 @@ def _extract_controls_view(
         blur_pending=tweak_state.blur_pending,
         show_install_blur_cta=show_cta,
         blur_notice=notice,
+        visual_summary=visual_summary,
+        dock_summary=dock_summary,
     )
+
+
+def summarize_visual_controls(
+    *,
+    transparency_mode: DockTransparencyMode,
+    background_opacity: float,
+    panel_blur: bool,
+    panel_sigma: int,
+    dock_blur: bool = False,
+    dock_sigma: int = 30,
+) -> str:
+    """Format a compact one-line summary for the collapsed visual expander."""
+    pct = round(background_opacity * 100)
+    if transparency_mode is DockTransparencyMode.FIXED:
+        mode_part = f"固定透明 {pct}%"
+    elif transparency_mode is DockTransparencyMode.DYNAMIC:
+        mode_part = f"动态透明 {pct}%"
+    else:
+        mode_part = "原生默认透明"
+    panel_part = f"顶栏模糊 {panel_sigma}" if panel_blur else "顶栏未模糊"
+    parts = [mode_part, panel_part]
+    if dock_blur:
+        parts.append(f"Dock 模糊 {dock_sigma}")
+    return " · ".join(parts)
+
+
+def summarize_dock_feel(
+    *,
+    click_minimize: bool,
+    floating_island: bool,
+    smart_autohide: bool,
+) -> str:
+    """Format a compact one-line summary for the Dock feel expander."""
+    enabled: list[str] = []
+    if click_minimize:
+        enabled.append("点击最小化")
+    if floating_island:
+        enabled.append("底部悬浮岛")
+    if smart_autohide:
+        enabled.append("智能避让隐藏")
+    if not enabled:
+        return "全部为默认行为（点击展开快捷开关）"
+    return "已开启：" + " · ".join(enabled)
 
 
 def _build_blur_notice(tweak_state: TweakStateReport) -> tuple[bool, str]:
@@ -2499,6 +2617,46 @@ def build_extension_install_confirm_view(
         to_disable=disables,
         pending_relogin=pendings,
         relogin_required=plan.relogin_required,
+    )
+
+
+def should_prompt_missing_extensions(
+    plan: ExtensionDeploymentPlan,
+) -> bool:
+    """Return whether ``plan`` requires downloading missing extensions.
+
+    Args:
+        plan: Read-only 4-bucket extension deployment plan.
+
+    Returns:
+        ``True`` only when ``plan.to_download`` is non-empty; already
+        installed or ``pending_relogin`` extensions do not trigger a prompt.
+    """
+    return bool(plan.to_download)
+
+
+def build_missing_extensions_prompt_view(
+    profile_name: str,
+    plan: ExtensionDeploymentPlan,
+) -> ExtensionInstallConfirmViewModel:
+    """Build missing-extension prompt copy reusing deployment confirmation.
+
+    Args:
+        profile_name: Human-readable profile name shown in the heading.
+        plan: 4-bucket extension deployment plan for that profile.
+
+    Returns:
+        :class:`ExtensionInstallConfirmViewModel` with contextual heading and
+        localized action button labels.
+    """
+    base = build_extension_install_confirm_view(plan)
+    missing_count = len(plan.to_download)
+    display_name = profile_name.strip() or plan.target_label
+    return replace(
+        base,
+        heading=f"方案「{display_name}」缺少 {missing_count} 项配套扩展",
+        confirm_label="立即下载安装",
+        cancel_label="暂不安装",
     )
 
 
